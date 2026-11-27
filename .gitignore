@@ -1,0 +1,23 @@
+# runtime data
+/data/
+*.db
+*.db-shm
+*.db-wal
+/bin/
+
+# web
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+
+# env & editor
+.env
+.env.local
+*.log
+.DS_Store
+.idea/
+.vscode/
+
+# test artifacts
+test-results/
+/*.png

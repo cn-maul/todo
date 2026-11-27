@@ -1,0 +1,15 @@
+@import "@heroui/styles";
+
+/* Scan the app source for utility classes. */
+@source "./**/*.ts";
+@source "./**/*.tsx";
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+}

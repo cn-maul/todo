@@ -1,0 +1,1441 @@
+openapi: 3.1.0
+info:
+  title: Todo API
+  version: 1.2.0
+  summary: Self-hosted task management API
+  description: |
+    Versioned REST + SSE API used by the web UI and external clients (Android).
+
+    - Auth: `Authorization: Bearer <token>` on every endpoint except `/health`.
+    - Times are RFC3339 UTC.
+    - Tasks are addressable by `ref` (e.g. `T009`) or numeric `id`.
+    - `/api/v1` only grows: fields and endpoints may be added, never removed or
+      redefined within the same major version.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: https://{host}/api/v1
+    variables:
+      host:
+        default: todo.example.com
+        description: Your deployment host (Cloudflare Tunnel hostname).
+security:
+  - bearerAuth: []
+tags:
+  - name: meta
+    description: Health, status and capability discovery
+  - name: tasks
+    description: Tasks and subtasks (M1)
+  - name: chat
+    description: AI conversation over SSE (M3)
+  - name: settings
+    description: LLM configuration and instance settings (M2)
+
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      tags: [meta]
+      summary: Liveness check (no auth)
+      security: []
+      responses:
+        '200':
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '429':
+          description: Rate limited by the edge or the service
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /status:
+    get:
+      operationId: getStatus
+      tags: [meta]
+      summary: Database and LLM status
+      x-milestone: M0
+      responses:
+        '200':
+          description: Current status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /meta:
+    get:
+      operationId: getMeta
+      tags: [meta]
+      summary: API version, capabilities and limits
+      x-milestone: M0
+      responses:
+        '200':
+          description: Contract metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meta'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /tasks:
+    get:
+      operationId: listTasks
+      tags: [tasks]
+      summary: List tasks
+      description: |
+        Returns task summaries. Subtask edits bump the parent task's
+        `updated_at`; incremental clients should then fetch the task detail.
+      x-milestone: M1
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/TaskStatus'
+        - name: q
+          in: query
+          description: Substring match on title and next step.
+          schema:
+            type: string
+            maxLength: 200
+        - name: updated_since
+          in: query
+          description: |
+            Only tasks updated at or after this time (inclusive, incremental
+            sync). Use the previous response's `server_time` as the next cursor
+            and de-duplicate the boundary item by `id`.
+          schema:
+            type: string
+            format: date-time
+        - name: include_deleted
+          in: query
+          description: Include soft-deleted tasks as tombstones.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Task list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      operationId: createTask
+      tags: [tasks]
+      summary: Create a task
+      x-milestone: M1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskCreate'
+      responses:
+        '201':
+          description: Created task
+          headers:
+            Location:
+              description: Canonical URL path of the new task.
+              schema:
+                type: string
+                example: /api/v1/tasks/T001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /tasks/{ref}:
+    parameters:
+      - $ref: '#/components/parameters/Ref'
+    get:
+      operationId: getTask
+      tags: [tasks]
+      summary: Get a task with subtasks
+      description: |
+        Soft-deleted tasks are still returned, with `deleted_at` set, so a
+        client can offer restore.
+      x-milestone: M1
+      responses:
+        '200':
+          description: Task detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      operationId: updateTask
+      tags: [tasks]
+      summary: Update title, next step, status or ordering
+      description: |
+        `status` may only move between `active` and `todo`. Use
+        `/tasks/{ref}/complete` or `/tasks/{ref}/cancel` for `done` and
+        `cancelled`, so confirmation rules apply.
+      x-milestone: M1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskUpdate'
+      responses:
+        '200':
+          description: Updated task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      operationId: deleteTask
+      tags: [tasks]
+      summary: Soft-delete a task
+      x-milestone: M1
+      responses:
+        '204':
+          description: Deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tasks/{ref}/complete:
+    parameters:
+      - $ref: '#/components/parameters/Ref'
+    post:
+      operationId: completeTask
+      tags: [tasks]
+      summary: Mark a task complete
+      description: |
+        If the task has unfinished subtasks and `force` is not true, returns
+        `409 open_subtasks`. The client should confirm with the user and retry
+        with `force: true`.
+      x-milestone: M1
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteRequest'
+      responses:
+        '200':
+          description: Completed task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Unfinished subtasks exist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpenSubtasksError'
+
+  /tasks/{ref}/block:
+    parameters:
+      - $ref: '#/components/parameters/Ref'
+    post:
+      operationId: blockTask
+      tags: [tasks]
+      summary: Mark a task blocked
+      x-milestone: M1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReasonRequest'
+      responses:
+        '200':
+          description: Updated task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tasks/{ref}/unblock:
+    parameters:
+      - $ref: '#/components/parameters/Ref'
+    post:
+      operationId: unblockTask
+      tags: [tasks]
+      summary: Clear the blocked state
+      x-milestone: M1
+      responses:
+        '200':
+          description: Updated task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tasks/{ref}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/Ref'
+    post:
+      operationId: cancelTask
+      tags: [tasks]
+      summary: Cancel a task, keeping its record
+      x-milestone: M1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReasonRequest'
+      responses:
+        '200':
+          description: Updated task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tasks/{ref}/restore:
+    parameters:
+      - $ref: '#/components/parameters/Ref'
+    post:
+      operationId: restoreTask
+      tags: [tasks]
+      summary: Restore a soft-deleted task
+      x-milestone: M1
+      responses:
+        '200':
+          description: Restored task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tasks/{ref}/subtasks:
+    parameters:
+      - $ref: '#/components/parameters/Ref'
+    post:
+      operationId: createSubtask
+      tags: [tasks]
+      summary: Add a subtask
+      x-milestone: M1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubtaskCreate'
+      responses:
+        '201':
+          description: Created subtask
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subtask'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Subtask limit reached (50 per task)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /subtasks/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+    patch:
+      operationId: updateSubtask
+      tags: [tasks]
+      summary: Update or toggle a subtask
+      x-milestone: M1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubtaskUpdate'
+      responses:
+        '200':
+          description: Updated subtask
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subtask'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      operationId: deleteSubtask
+      tags: [tasks]
+      summary: Delete a subtask
+      x-milestone: M1
+      responses:
+        '204':
+          description: Deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /logs:
+    get:
+      operationId: listAuditLogs
+      tags: [tasks]
+      summary: Append-only audit log
+      x-milestone: M1
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: before
+          in: query
+          description: Return entries with id < before.
+          schema:
+            type: integer
+        - name: task
+          in: query
+          description: Filter by task ref or id.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Audit entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, count]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AuditLog'
+                  count:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /chat/sessions:
+    get:
+      operationId: listChatSessions
+      tags: [chat]
+      summary: List chat sessions
+      x-milestone: M3
+      responses:
+        '200':
+          description: Sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ChatSession'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      operationId: createChatSession
+      tags: [chat]
+      summary: Create a chat session
+      description: The body is optional; an empty title becomes "新对话".
+      x-milestone: M3
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                  maxLength: 80
+      responses:
+        '201':
+          description: Session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatSession'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /chat/sessions/{id}/messages:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+    get:
+      operationId: listChatMessages
+      tags: [chat]
+      summary: Message history
+      x-milestone: M3
+      responses:
+        '200':
+          description: Messages
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ChatMessage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      operationId: sendChatMessage
+      tags: [chat]
+      summary: Send a message; response is an SSE stream
+      x-milestone: M3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatMessageRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/SSE'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            `chat_busy` when this session is already generating, or
+            `awaiting_confirmation` when a prior action is still pending.
+            The latter includes an `action` object so the client can show the
+            confirmation card again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AwaitingConfirmation'
+        '502':
+          description: LLM upstream error while connecting
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: LLM not configured or upstream unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /chat/confirm:
+    post:
+      operationId: confirmChatAction
+      tags: [chat]
+      summary: Confirm or reject a pending action; returns a new SSE stream
+      x-milestone: M3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/SSE'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Action already used or expired (`action_used` / `action_expired`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: LLM upstream error while connecting
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: LLM not configured or upstream unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /chat/sessions/{id}/cancel:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+    post:
+      operationId: cancelChatGeneration
+      tags: [chat]
+      summary: Stop the in-flight generation
+      x-milestone: M3
+      responses:
+        '204':
+          description: Cancelled (or nothing to cancel)
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /settings/llm:
+    get:
+      operationId: getLLMSettings
+      tags: [settings]
+      summary: Current LLM configuration (API key masked)
+      x-milestone: M2
+      responses:
+        '200':
+          description: Configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LLMConfig'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      operationId: updateLLMSettings
+      tags: [settings]
+      summary: Save LLM configuration (takes effect immediately)
+      description: An empty or omitted `api_key` keeps the existing key.
+      x-milestone: M2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LLMConfigUpdate'
+      responses:
+        '200':
+          description: Saved configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LLMConfig'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      operationId: clearLLMSettings
+      tags: [settings]
+      summary: Clear DB configuration and fall back to environment variables
+      x-milestone: M2
+      responses:
+        '204':
+          description: Cleared
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /settings/llm/probe:
+    post:
+      operationId: probeLLM
+      tags: [settings]
+      summary: Detect protocol and list models
+      x-milestone: M2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LLMProbeRequest'
+      responses:
+        '200':
+          description: Probe result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LLMProbeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '502':
+          description: Probe failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /settings/llm/test:
+    post:
+      operationId: testLLM
+      tags: [settings]
+      summary: Send a minimal request to validate the configuration
+      description: Upstream failures are returned as 200 with `ok=false` and `error`.
+      x-milestone: M2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LLMProbeRequest'
+      responses:
+        '200':
+          description: Test result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LLMTestResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '502':
+          description: Upstream error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /settings/llm/usage:
+    get:
+      operationId: getLLMUsage
+      tags: [settings]
+      summary: Token usage summary
+      x-milestone: M2
+      parameters:
+        - name: days
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 365
+            default: 30
+      responses:
+        '200':
+          description: Usage summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /setup/status:
+    get:
+      operationId: getSetupStatus
+      tags: [settings]
+      summary: Whether the instance still needs first-run configuration
+      x-milestone: M2
+      responses:
+        '200':
+          description: Setup status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SetupStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /token/rotate:
+    post:
+      operationId: rotateToken
+      tags: [settings]
+      summary: Rotate the API token; the old token stops working immediately
+      x-milestone: M2
+      responses:
+        '200':
+          description: New token (shown once)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenRotateResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: TODO_TOKEN owns the token; change the environment variable instead
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Single-user API token.
+
+  parameters:
+    Ref:
+      name: ref
+      in: path
+      required: true
+      description: Task reference, e.g. T009, or numeric id.
+      schema:
+        type: string
+        pattern: '^(T[0-9]+|[0-9]+)$'
+
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing or invalid token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    SSE:
+      description: |
+        Server-Sent Events. Events: `meta`, `text`, `thinking`, `tool`,
+        `task`, `confirm`, `usage`, `done`, `error`. A comment line `: ping`
+        is sent every 15 seconds. Tool events carry `state` =
+        running|done|error|rejected|skipped. `done.stop_reason` is one of
+        end_turn, max_tokens, max_iterations, awaiting_confirmation,
+        cancelled, error. When a tool needs confirmation the stream ends with
+        `done {"stop_reason":"awaiting_confirmation"}`; the client then calls
+        `/chat/confirm`, which returns a new SSE stream. Pending actions
+        expire after 10 minutes. Clients should ignore unknown events.
+      content:
+        text/event-stream:
+          schema:
+            type: string
+          example: |
+            event: meta
+            data: {"session_id":1,"message_id":42}
+
+            event: text
+            data: {"delta":"好的，我来处理。"}
+
+            event: done
+            data: {"stop_reason":"end_turn"}
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+
+    OpenSubtasksError:
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          required: [open_subtasks]
+          properties:
+            open_subtasks:
+              type: integer
+              minimum: 1
+
+    Health:
+      type: object
+      required: [status, version, api_version]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        version:
+          type: string
+        api_version:
+          type: integer
+
+    LLMStatus:
+      type: object
+      required: [configured, source]
+      properties:
+        configured:
+          type: boolean
+        source:
+          type: string
+          enum: [database, env, none]
+        provider:
+          type: string
+        endpoint:
+          type: string
+        model:
+          type: string
+        protocol:
+          type: string
+        api_key_set:
+          type: boolean
+        api_key_hint:
+          type: string
+
+    Status:
+      type: object
+      required: [status, version, api_version, db, llm, stats]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        version:
+          type: string
+        api_version:
+          type: integer
+        db:
+          type: object
+          required: [ok]
+          properties:
+            ok:
+              type: boolean
+        llm:
+          $ref: '#/components/schemas/LLMStatus'
+        stats:
+          type: object
+          properties:
+            tasks:
+              type: integer
+
+    Meta:
+      type: object
+      required: [api_version, server_version, capabilities, limits, auth]
+      properties:
+        api_version:
+          type: integer
+        server_version:
+          type: string
+        capabilities:
+          type: array
+          items:
+            type: string
+        limits:
+          type: object
+          properties:
+            title_max:
+              type: integer
+            next_step_max:
+              type: integer
+            subtask_title_max:
+              type: integer
+            subtasks_per_task:
+              type: integer
+            reason_max:
+              type: integer
+            log_limit_max:
+              type: integer
+            body_max_bytes:
+              type: integer
+            max_iterations:
+              type: integer
+            chat_message_max:
+              type: integer
+            chat_session_list_max:
+              type: integer
+            pending_action_ttl_sec:
+              type: integer
+        auth:
+          type: object
+          properties:
+            scheme:
+              type: string
+            managed_by_env:
+              type: boolean
+              description: True when TODO_TOKEN owns the token; rotation is disabled.
+
+    TaskStatus:
+      type: string
+      enum: [active, todo, done, cancelled]
+
+    Subtask:
+      type: object
+      required: [id, title, done, sort_order]
+      properties:
+        id:
+          type: integer
+        title:
+          type: string
+          maxLength: 200
+        done:
+          type: boolean
+        sort_order:
+          type: integer
+
+    TaskSummary:
+      type: object
+      required:
+        [id, ref, title, status, next_step, blocked_reason, cancel_reason,
+         subtask_total, subtask_done, created_at, updated_at, completed_at,
+         deleted_at]
+      properties:
+        id:
+          type: integer
+        ref:
+          type: string
+          pattern: '^T[0-9]+$'
+        title:
+          type: string
+          maxLength: 200
+        status:
+          $ref: '#/components/schemas/TaskStatus'
+        next_step:
+          type: string
+          maxLength: 500
+        blocked_reason:
+          type: string
+        cancel_reason:
+          type: string
+        subtask_total:
+          type: integer
+        subtask_done:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: [string, 'null']
+          format: date-time
+        deleted_at:
+          type: [string, 'null']
+          format: date-time
+
+    Task:
+      allOf:
+        - $ref: '#/components/schemas/TaskSummary'
+        - type: object
+          required: [subtasks]
+          properties:
+            subtasks:
+              type: array
+              items:
+                $ref: '#/components/schemas/Subtask'
+
+    TaskList:
+      type: object
+      required: [items, count, server_time]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaskSummary'
+        count:
+          type: integer
+        server_time:
+          type: string
+          format: date-time
+
+    TaskCreate:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        status:
+          type: string
+          enum: [active, todo]
+          default: todo
+          description: New tasks may start as todo or active.
+        next_step:
+          type: string
+          maxLength: 500
+
+    TaskUpdate:
+      type: object
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        next_step:
+          type: string
+          maxLength: 500
+        status:
+          type: string
+          enum: [active, todo]
+          description: Use the complete/cancel endpoints for other states.
+        sort_order:
+          type: integer
+
+    CompleteRequest:
+      type: object
+      properties:
+        force:
+          type: boolean
+          default: false
+          description: Complete even when unfinished subtasks remain.
+
+    ReasonRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+
+    SubtaskCreate:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        sort_order:
+          type: integer
+
+    SubtaskUpdate:
+      type: object
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        done:
+          type: boolean
+        sort_order:
+          type: integer
+
+    AuditLog:
+      type: object
+      required: [id, task_id, action, detail, actor, created_at]
+      properties:
+        id:
+          type: integer
+        task_id:
+          type: [integer, 'null']
+        action:
+          type: string
+        detail:
+          type: string
+        actor:
+          type: string
+          enum: [user, ai, system]
+        created_at:
+          type: string
+          format: date-time
+
+    ChatSession:
+      type: object
+      required: [id, title, created_at, updated_at]
+      properties:
+        id:
+          type: integer
+        title:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    PendingAction:
+      type: object
+      required: [action_id, tool, args, summary, expires_at]
+      properties:
+        action_id:
+          type: string
+        session_id:
+          type: integer
+        tool:
+          type: string
+        args:
+          type: object
+          additionalProperties: true
+        summary:
+          type: string
+        status:
+          type: string
+          enum: [pending, confirmed, rejected, expired]
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+
+    AwaitingConfirmation:
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          required: [action]
+          properties:
+            action:
+              $ref: '#/components/schemas/PendingAction'
+
+    ChatMessage:
+      type: object
+      required: [id, session_id, role, content, created_at]
+      properties:
+        id:
+          type: integer
+        session_id:
+          type: integer
+        role:
+          type: string
+          enum: [user, assistant, tool]
+        content:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    ChatMessageRequest:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: string
+          minLength: 1
+          maxLength: 8000
+
+    ConfirmRequest:
+      type: object
+      required: [action_id, approve]
+      properties:
+        action_id:
+          type: string
+        approve:
+          type: boolean
+
+    LLMConfig:
+      type: object
+      required:
+        [provider, endpoint, model, protocol, api_key_set, source, configured]
+      properties:
+        provider:
+          type: string
+        endpoint:
+          type: string
+        model:
+          type: string
+        protocol:
+          type: string
+          enum: ['', openai-chat, openai-responses, anthropic]
+        api_key_set:
+          type: boolean
+        api_key_hint:
+          type: string
+          description: Last four characters only.
+        source:
+          type: string
+          enum: [database, env, none]
+        configured:
+          type: boolean
+        updated_at:
+          type: string
+          format: date-time
+
+    LLMConfigUpdate:
+      type: object
+      required: [endpoint, model]
+      properties:
+        provider:
+          type: string
+        endpoint:
+          type: string
+          format: uri
+        model:
+          type: string
+        protocol:
+          type: string
+          enum: ['', openai-chat, openai-responses, anthropic]
+        api_key:
+          type: string
+          description: Empty or omitted keeps the existing key.
+
+    LLMModel:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+        type:
+          type: string
+        context_window:
+          type: integer
+
+    LLMProbeRequest:
+      type: object
+      properties:
+        endpoint:
+          type: string
+          format: uri
+          description: Empty uses the saved endpoint.
+        api_key:
+          type: string
+          description: Empty uses the saved key.
+        protocol:
+          type: string
+          enum: ['', openai-chat, openai-responses, anthropic]
+        model:
+          type: string
+          description: Optional; used by the test endpoint when no model is saved.
+        force:
+          type: boolean
+          description: Bypass the 10-minute model-list cache.
+
+    LLMProbeResponse:
+      type: object
+      required: [protocol, models, detected_auto]
+      properties:
+        protocol:
+          type: string
+          enum: [openai-chat, openai-responses, anthropic]
+        detected_auto:
+          type: boolean
+        models:
+          type: array
+          items:
+            $ref: '#/components/schemas/LLMModel'
+        warning:
+          type: string
+          description: Non-fatal warning, e.g. the /models endpoint was unavailable.
+
+    LLMTestResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        latency_ms:
+          type: integer
+        protocol:
+          type: string
+        model:
+          type: string
+        reply:
+          type: string
+          description: Short reply text from the model.
+        error:
+          type: string
+
+    ModelUsage:
+      type: object
+      required: [model, prompt_tokens, completion_tokens]
+      properties:
+        model:
+          type: string
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+
+    UsageSummary:
+      type: object
+      required: [days, total_prompt_tokens, total_completion_tokens, by_model]
+      properties:
+        days:
+          type: integer
+        total_prompt_tokens:
+          type: integer
+        total_completion_tokens:
+          type: integer
+        by_model:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelUsage'
+
+    SetupStatus:
+      type: object
+      required: [token_valid, llm_configured, llm_source, app_version]
+      properties:
+        token_valid:
+          type: boolean
+        llm_configured:
+          type: boolean
+        llm_source:
+          type: string
+          enum: [database, env, none]
+        token_managed_by_env:
+          type: boolean
+        llm_error:
+          type: string
+          description: Present when the stored configuration cannot be read or decrypted.
+        app_version:
+          type: string
+
+    TokenRotateResponse:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
