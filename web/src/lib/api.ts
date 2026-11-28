@@ -35,6 +35,14 @@ export interface LLMSettings {
   model: string;
   protocol: string;
   has_key: boolean;
+  key_hint: string;
+}
+
+export interface LLMTestResult {
+  ok: boolean;
+  latency_ms: number;
+  model?: string;
+  error?: string;
 }
 
 export const LLM_PROTOCOLS = ["auto", "openai-chat", "openai-responses", "anthropic"] as const;
@@ -151,6 +159,9 @@ export class APIClient {
   }
   saveLLMSettings(input: LLMSettingsInput): Promise<LLMSettings> {
     return this.request("PUT", "/api/v1/settings/llm", input) as Promise<LLMSettings>;
+  }
+  testLLMSettings(): Promise<LLMTestResult> {
+    return this.request("POST", "/api/v1/settings/llm/test") as Promise<LLMTestResult>;
   }
   clearLLMSettings(): Promise<void> {
     return this.request("DELETE", "/api/v1/settings/llm") as Promise<void>;

@@ -59,6 +59,7 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, version, token string)
 	mux.Handle("POST /api/v1/chat/sessions/{id}/messages", s.protected(s.sendChatMessage))
 
 	mux.Handle("GET /api/v1/settings/llm", s.protected(s.getLLMSettings))
+	mux.Handle("POST /api/v1/settings/llm/test", s.protected(s.testLLMSettings))
 	mux.Handle("PUT /api/v1/settings/llm", s.protected(s.updateLLMSettings))
 	mux.Handle("DELETE /api/v1/settings/llm", s.protected(s.clearLLMSettings))
 

@@ -28,6 +28,15 @@ func (s *Server) updateLLMSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, pub)
 }
 
+func (s *Server) testLLMSettings(w http.ResponseWriter, r *http.Request) {
+	result, err := s.llm.Test(r.Context())
+	if err != nil {
+		mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
 func (s *Server) clearLLMSettings(w http.ResponseWriter, r *http.Request) {
 	if err := s.llm.Clear(r.Context()); err != nil {
 		mapError(w, err)

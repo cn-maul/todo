@@ -17,23 +17,36 @@ import (
 	"github.com/cn-maul/rosetta"
 )
 
-// Public is the API-facing view of the settings. The key is never returned.
+// Public is the API-facing view of the settings. The key is never returned,
+// only a masked prefix/suffix hint so the operator can verify which key is
+// stored.
 type Public struct {
 	Endpoint string `json:"endpoint"`
 	Model    string `json:"model"`
 	Protocol string `json:"protocol"`
 	HasKey   bool   `json:"has_key"`
+	KeyHint  string `json:"key_hint"`
 }
 
-// SaveInput is the input for Save. An empty APIKey keeps the stored one.
+// TestResult is the outcome of a real upstream request made with the stored
+// configuration — the same code path as chat.
+type TestResult struct {
+	OK        bool   `json:"ok"`
+	LatencyMS int64  `json:"latency_ms"`
+	Model     string `json:"model,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// SaveInput is the input for Save. An empty APIKey keeps the stored one
+// (and is rejected when nothing is stored yet).
 // Protocol: "" or "auto" probes the endpoint; otherwise one of
 // "openai-chat", "openai-responses", "anthropic" (skips probing — use when
 // auto-detection picks the wrong protocol and chat fails with 401/404).
 type SaveInput struct {
-	Endpoint string
-	Model    string
-	APIKey   string
-	Protocol string
+	Endpoint string `json:"endpoint"`
+	Model    string `json:"model"`
+	APIKey   string `json:"api_key"`
+	Protocol string `json:"protocol"`
 }
 
 // SupportedProtocols lists the manually selectable rosetta protocols.
@@ -77,7 +90,8 @@ func (s *Service) Get(ctx context.Context) (Public, error) {
 		return Public{}, nil
 	}
 	return Public{
-		Endpoint: row.Endpoint, Model: row.Model, Protocol: row.Protocol, HasKey: row.APIKey != "",
+		Endpoint: row.Endpoint, Model: row.Model, Protocol: row.Protocol,
+		HasKey: row.APIKey != "", KeyHint: keyHint(row.APIKey),
 	}, nil
 }
 
@@ -98,6 +112,12 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (Public, error) {
 	if key == "" && current != nil {
 		key = current.APIKey
 	}
+	if key == "" && !isLocalEndpoint(endpoint) {
+		return Public{}, &ValidationError{
+			Field:   "api_key",
+			Message: "api_key is required（本机服务如 Ollama 可留空；Key 只会存起来，不会回传）",
+		}
+	}
 	if utf8.RuneCountInString(key) > maxAPIKeyLen {
 		return Public{}, &ValidationError{Field: "api_key", Message: "api_key is too long"}
 	}
@@ -105,13 +125,9 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (Public, error) {
 	protocol := ""
 	switch in.Protocol {
 	case "", "auto":
-		probeOpts := []rosetta.Option{rosetta.WithEndpoint(endpoint)}
-		if key != "" {
-			probeOpts = append(probeOpts, rosetta.WithAPIKey(key))
-		} else {
-			// rosetta requires a non-empty key; key-less endpoints (local
-			// Ollama etc.) get a placeholder.
-			probeOpts = append(probeOpts, rosetta.WithAPIKey("-"))
+		probeOpts := []rosetta.Option{
+			rosetta.WithEndpoint(endpoint),
+			rosetta.WithAPIKey(key),
 		}
 		probe, err := rosetta.DetectClient(ctx, probeOpts...)
 		if err != nil {
@@ -146,7 +162,31 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (Public, error) {
 		return Public{}, err
 	}
 	s.log.Info("llm settings saved", "endpoint", endpoint, "model", model, "protocol", protocol)
-	return Public{Endpoint: endpoint, Model: model, Protocol: protocol, HasKey: key != ""}, nil
+	return Public{
+		Endpoint: endpoint, Model: model, Protocol: protocol,
+		HasKey: true, KeyHint: keyHint(key),
+	}, nil
+}
+
+// Test makes a minimal real chat request with the stored configuration —
+// the exact code path chat uses — so 401s and wrong endpoints surface here
+// with their verbatim upstream error.
+func (s *Service) Test(ctx context.Context) (*TestResult, error) {
+	client, model, err := s.ChatClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	_, err = client.Chat(ctx, &rosetta.ChatRequest{
+		Model:           model,
+		Messages:        []rosetta.Message{rosetta.User("ping")},
+		MaxOutputTokens: 16,
+	})
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		return &TestResult{OK: false, LatencyMS: latency, Model: model, Error: sanitize(err.Error())}, nil
+	}
+	return &TestResult{OK: true, LatencyMS: latency, Model: model}, nil
 }
 
 // Clear removes the stored configuration.
@@ -198,6 +238,13 @@ func (s *Service) load(ctx context.Context) (*stored, error) {
 	return &row, nil
 }
 
+// chatPathSuffixes are request paths users tend to paste in full. The client
+// appends them itself, so keeping them would double the path and many
+// gateways answer unknown paths with a misleading 401.
+var chatPathSuffixes = []string{"/chat/completions", "/responses", "/messages", "/models"}
+
+// normalizeEndpoint trims, validates and normalizes the endpoint: the value
+// must be the API base (…/v1), not a full request URL.
 func normalizeEndpoint(raw string) (string, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
@@ -210,7 +257,15 @@ func normalizeEndpoint(raw string) (string, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", &ValidationError{Field: "endpoint", Message: "endpoint must be an http(s) URL"}
 	}
-	return v, nil
+	u.Path = strings.TrimSuffix(u.Path, "/")
+	lower := strings.ToLower(u.Path)
+	for _, suffix := range chatPathSuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			u.Path = u.Path[:len(u.Path)-len(suffix)]
+			break
+		}
+	}
+	return strings.TrimSuffix(u.String(), "/"), nil
 }
 
 func validateText(field, raw string, max int, required bool) (string, error) {
@@ -236,6 +291,29 @@ func (e *ValidationError) Error() string { return e.Message }
 type UpstreamError struct{ Message string }
 
 func (e *UpstreamError) Error() string { return e.Message }
+
+// isLocalEndpoint reports whether the endpoint points at the same machine,
+// where key-less services like Ollama are typical.
+func isLocalEndpoint(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// keyHint returns a masked fingerprint of an API key, e.g. "sk-ab…9f2c".
+func keyHint(key string) string {
+	if key == "" {
+		return ""
+	}
+	r := []rune(key)
+	if len(r) <= 8 {
+		return "•••"
+	}
+	return string(r[:5]) + "…" + string(r[len(r)-4:])
+}
 
 // sanitize strips anything that looks like an API key from upstream errors.
 func sanitize(msg string) string {
