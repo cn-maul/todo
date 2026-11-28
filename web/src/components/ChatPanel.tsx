@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button, Input } from "@heroui/react";
+import { Button, ScrollShadow, Spinner, TextArea, Tooltip } from "@heroui/react";
+import SelectNative from "./SelectNative";
 import { errorMessage, type APIClient, type ChatMessage } from "../lib/api";
+import { PlusIcon, SendIcon, SparklesIcon, TrashIcon } from "./icons";
 
 export default function ChatPanel({ client }: { client: APIClient }) {
   const queryClient = useQueryClient();
@@ -68,99 +70,136 @@ export default function ChatPanel({ client }: { client: APIClient }) {
     sendMutation.mutate(text);
   }
 
-  const messages: (ChatMessage | { id: number; role: string; content: string })[] =
-    messagesQuery.data?.items ?? [];
+  const messages = messagesQuery.data?.items ?? [];
 
   return (
     <div className="flex h-full flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <select
-          value={sessionId ?? ""}
-          onChange={(event) => setSessionId(Number(event.target.value))}
-          className="rounded-lg border border-border bg-surface px-2 py-1.5 text-sm"
+      <div className="flex items-center gap-1.5">
+        <SelectNative
           aria-label="选择会话"
+          className="min-w-0 flex-1"
+          value={sessionId !== null ? String(sessionId) : ""}
+          onChange={(event) => {
+            const v = event.target.value;
+            if (v !== "") setSessionId(Number(v));
+          }}
         >
+          {sessions.length === 0 ? <option value="">暂无会话</option> : null}
           {sessions.map((session) => (
-            <option key={session.id} value={session.id}>
-              {session.title || `会话 #${session.id}`}
+            <option key={session.id} value={String(session.id)}>
+              {session.title || `会话 ${session.id}`}
             </option>
           ))}
-        </select>
-        <Button
-          size="sm"
-          variant="ghost"
-          onPress={() => createSessionMutation.mutate()}
-          isDisabled={createSessionMutation.isPending}
-        >
-          新建会话
-        </Button>
-        {sessionId !== null ? (
+        </SelectNative>
+        <Tooltip>
           <Button
-            size="sm"
+            isIconOnly
+            aria-label="新建会话"
             variant="ghost"
-            onPress={() => {
-              if (confirm("删除当前会话及其全部消息？")) {
-                deleteSessionMutation.mutate(sessionId);
-              }
-            }}
+            onPress={() => createSessionMutation.mutate()}
+            isDisabled={createSessionMutation.isPending}
           >
-            删除会话
+            <PlusIcon className="size-4" />
           </Button>
+          <Tooltip.Content>新建会话</Tooltip.Content>
+        </Tooltip>
+        {sessionId !== null ? (
+          <Tooltip>
+            <Button
+              isIconOnly
+              aria-label="删除当前会话"
+              variant="ghost"
+              className="text-danger hover:bg-danger/10"
+              onPress={() => {
+                if (confirm("删除当前会话及其全部消息？")) {
+                  deleteSessionMutation.mutate(sessionId);
+                }
+              }}
+            >
+              <TrashIcon className="size-4" />
+            </Button>
+            <Tooltip.Content>删除当前会话</Tooltip.Content>
+          </Tooltip>
         ) : null}
       </div>
 
       {sessions.length === 0 && !sessionsQuery.isLoading ? (
-        <p className="py-8 text-center text-sm text-muted">
-          还没有会话，点「新建会话」开始和 AI 对话管理任务。
-        </p>
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-2">
-          {messagesQuery.isLoading ? (
-            <p className="py-8 text-center text-sm text-muted">加载中…</p>
-          ) : (
-            messages.map((message) => (
-              <div
-                key={message.id}
-                className={`max-w-[85%] rounded-xl px-3 py-2 text-sm whitespace-pre-wrap ${
-                  message.role === "user"
-                    ? "self-end bg-accent text-accent-foreground"
-                    : "self-start bg-surface-secondary text-foreground"
-                }`}
-              >
-                {message.content}
-              </div>
-            ))
-          )}
-          {sendMutation.isPending ? (
-            <div className="self-start rounded-xl bg-surface-secondary px-3 py-2 text-sm text-muted">
-              AI 正在思考（可能需要操作任务）…
-            </div>
-          ) : null}
-          <div ref={bottomRef} />
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-border px-6 text-center">
+          <div className="flex size-11 items-center justify-center rounded-2xl bg-surface-secondary text-muted">
+            <SparklesIcon className="size-5" />
+          </div>
+          <p className="text-sm text-muted">
+            点右上角 + 新建会话，
+            <br />
+            然后告诉我要做什么任务
+          </p>
         </div>
+      ) : (
+        <ScrollShadow className="min-h-0 flex-1 rounded-2xl border border-border bg-background">
+          <div className="flex flex-col gap-2.5 p-3">
+            {messagesQuery.isLoading ? (
+              <div className="flex justify-center py-8">
+                <Spinner />
+              </div>
+            ) : (
+              messages.map((message) => (
+                <Bubble key={message.id} message={message} />
+              ))
+            )}
+            {sendMutation.isPending ? (
+              <div className="flex items-center gap-2 self-start rounded-2xl rounded-bl-md bg-surface-secondary px-3.5 py-2.5 text-sm text-muted">
+                <Spinner className="size-3.5" />
+                AI 正在思考（可能正在操作任务）…
+              </div>
+            ) : null}
+            <div ref={bottomRef} />
+          </div>
+        </ScrollShadow>
       )}
 
       {error ? (
-        <p className="rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-sm text-danger">
+        <p className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
           {error}
         </p>
       ) : null}
 
-      <form className="flex gap-2" onSubmit={submit}>
-        <Input
-          className="flex-1"
+      <form className="relative" onSubmit={submit}>
+        <TextArea
+          aria-label="消息内容"
+          rows={2}
           placeholder="例如：帮我加一个明天交房租的任务"
           value={content}
           onChange={(event) => setContent(event.target.value)}
+          className="w-full pr-12"
         />
         <Button
           type="submit"
+          isIconOnly
+          aria-label="发送"
           variant="primary"
+          className="absolute bottom-2.5 right-2"
           isDisabled={!content.trim() || sessionId === null || sendMutation.isPending}
         >
-          发送
+          <SendIcon className="size-4" />
         </Button>
       </form>
+    </div>
+  );
+}
+
+function Bubble({ message }: { message: ChatMessage }) {
+  const isUser = message.role === "user";
+  return (
+    <div className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
+      <div
+        className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
+          isUser
+            ? "rounded-br-md bg-[var(--accent)] text-white"
+            : "rounded-bl-md bg-surface-secondary text-foreground"
+        }`}
+      >
+        {message.content}
+      </div>
     </div>
   );
 }
