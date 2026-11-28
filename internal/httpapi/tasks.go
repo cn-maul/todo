@@ -19,12 +19,13 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Title string `json:"title"`
+		Title    string `json:"title"`
+		ParentID *int64 `json:"parent_id"`
 	}
 	if err := decodeBody(w, r, &in); err != nil {
 		return
 	}
-	t, err := s.tasks.Create(r.Context(), in.Title)
+	t, err := s.tasks.Create(r.Context(), in.Title, in.ParentID)
 	if err != nil {
 		mapError(w, err)
 		return

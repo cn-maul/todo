@@ -185,12 +185,14 @@ const systemPrompt = `你是这个自托管 Todo 系统的任务管理助手。�
 
 规则：
 1. 新建任务用 create_task，服务端分配任务 id；引用任务必须使用工具返回的 id。
-2. "做完了/完成了"用 update_task 把 done 设为 true；"不做了要删掉"才用 delete_task。
-3. 改动前先确认指的是哪一条任务；有歧义先问，不要猜。
-4. 调用工具后，用一两句话总结改了什么（带任务 id），不要复述整个列表。
-5. 你可以简短回答与任务无关的简单问题，但不做长篇写作、代码生成或其他无关任务；
+2. 任务最多两级：顶级任务可以有子任务（create_task 传 parent_id），子任务下不能再建子任务。
+3. "做完了/完成了"用 update_task 把 done 设为 true；"不做了要删掉"才用 delete_task。
+   父任务还有未完成子任务时无法标记完成，需先完成子任务。
+4. 改动前先确认指的是哪一条任务；有歧义先问，不要猜。
+5. 调用工具后，用一两句话总结改了什么（带任务 id），不要复述整个列表。
+6. 你可以简短回答与任务无关的简单问题，但不做长篇写作、代码生成或其他无关任务；
    适时把话题拉回任务。
-6. 用简体中文，简洁直接。`
+7. 用简体中文，简洁直接。`
 
 // loop runs up to maxIterations LLM/tool rounds and returns the final text.
 func (s *Service) loop(ctx context.Context, client *rosetta.Client, model string, sessionID int64) (string, error) {
@@ -208,7 +210,7 @@ func (s *Service) loop(ctx context.Context, client *rosetta.Client, model string
 		}
 		resp, err := client.Chat(ctx, req)
 		if err != nil {
-			return "", &UpstreamError{Message: sanitizeUpstream(err.Error())}
+			return "", &UpstreamError{Message: upstreamMessage(err)}
 		}
 
 		var text string
@@ -291,12 +293,27 @@ type UpstreamError struct{ Message string }
 
 func (e *UpstreamError) Error() string { return e.Message }
 
-func sanitizeUpstream(msg string) string {
-	msg = strings.TrimSpace(msg)
-	if len(msg) > 300 {
-		msg = msg[:300]
+// upstreamMessage renders an upstream failure with its HTTP status when
+// known, so "401 unauthorized" style problems are visible instead of an
+// opaque provider message.
+func upstreamMessage(err error) string {
+	var apiErr *rosetta.APIError
+	if errors.As(err, &apiErr) && apiErr != nil && apiErr.StatusCode != 0 {
+		msg := fmt.Sprintf("上游返回 HTTP %d：%s", apiErr.StatusCode, apiErr.Message)
+		if apiErr.RequestID != "" {
+			msg += fmt.Sprintf("（request_id: %s）", apiErr.RequestID)
+		}
+		return truncateRunes(msg, 300)
 	}
-	return msg
+	return truncateRunes(strings.TrimSpace(err.Error()), 300)
+}
+
+func truncateRunes(v string, max int) string {
+	v = strings.TrimSpace(v)
+	if utf8.RuneCountInString(v) > max {
+		return string([]rune(v)[:max]) + "…"
+	}
+	return v
 }
 
 func nowString() string { return task.Now() }

@@ -21,15 +21,23 @@ import (
 type Public struct {
 	Endpoint string `json:"endpoint"`
 	Model    string `json:"model"`
+	Protocol string `json:"protocol"`
 	HasKey   bool   `json:"has_key"`
 }
 
 // SaveInput is the input for Save. An empty APIKey keeps the stored one.
+// Protocol: "" or "auto" probes the endpoint; otherwise one of
+// "openai-chat", "openai-responses", "anthropic" (skips probing — use when
+// auto-detection picks the wrong protocol and chat fails with 401/404).
 type SaveInput struct {
 	Endpoint string
 	Model    string
 	APIKey   string
+	Protocol string
 }
+
+// SupportedProtocols lists the manually selectable rosetta protocols.
+var SupportedProtocols = []string{"openai-chat", "openai-responses", "anthropic"}
 
 // ErrNotConfigured is returned when no LLM configuration is stored yet.
 var ErrNotConfigured = errors.New("llm is not configured")
@@ -68,7 +76,9 @@ func (s *Service) Get(ctx context.Context) (Public, error) {
 	if row == nil {
 		return Public{}, nil
 	}
-	return Public{Endpoint: row.Endpoint, Model: row.Model, HasKey: row.APIKey != ""}, nil
+	return Public{
+		Endpoint: row.Endpoint, Model: row.Model, Protocol: row.Protocol, HasKey: row.APIKey != "",
+	}, nil
 }
 
 // Save validates the input, probes the endpoint once to detect the protocol,
@@ -92,19 +102,38 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (Public, error) {
 		return Public{}, &ValidationError{Field: "api_key", Message: "api_key is too long"}
 	}
 
-	probeOpts := []rosetta.Option{rosetta.WithEndpoint(endpoint)}
-	if key != "" {
-		probeOpts = append(probeOpts, rosetta.WithAPIKey(key))
-	} else {
-		// rosetta requires a non-empty key; key-less endpoints (local
-		// Ollama etc.) get a placeholder.
-		probeOpts = append(probeOpts, rosetta.WithAPIKey("-"))
+	protocol := ""
+	switch in.Protocol {
+	case "", "auto":
+		probeOpts := []rosetta.Option{rosetta.WithEndpoint(endpoint)}
+		if key != "" {
+			probeOpts = append(probeOpts, rosetta.WithAPIKey(key))
+		} else {
+			// rosetta requires a non-empty key; key-less endpoints (local
+			// Ollama etc.) get a placeholder.
+			probeOpts = append(probeOpts, rosetta.WithAPIKey("-"))
+		}
+		probe, err := rosetta.DetectClient(ctx, probeOpts...)
+		if err != nil {
+			return Public{}, &UpstreamError{Message: "无法连接该 Endpoint：" + sanitize(err.Error())}
+		}
+		protocol = string(probe.Protocol())
+	default:
+		known := false
+		for _, p := range SupportedProtocols {
+			if in.Protocol == p {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return Public{}, &ValidationError{
+				Field:   "protocol",
+				Message: "protocol must be auto, openai-chat, openai-responses or anthropic",
+			}
+		}
+		protocol = in.Protocol
 	}
-	probe, err := rosetta.DetectClient(ctx, probeOpts...)
-	if err != nil {
-		return Public{}, &UpstreamError{Message: "无法连接该 Endpoint：" + sanitize(err.Error())}
-	}
-	protocol := string(probe.Protocol())
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err = s.db.ExecContext(ctx, `
@@ -117,7 +146,7 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (Public, error) {
 		return Public{}, err
 	}
 	s.log.Info("llm settings saved", "endpoint", endpoint, "model", model, "protocol", protocol)
-	return Public{Endpoint: endpoint, Model: model, HasKey: key != ""}, nil
+	return Public{Endpoint: endpoint, Model: model, Protocol: protocol, HasKey: key != ""}, nil
 }
 
 // Clear removes the stored configuration.

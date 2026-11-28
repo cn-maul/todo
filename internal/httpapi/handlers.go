@@ -41,7 +41,12 @@ func mapError(w http.ResponseWriter, err error) {
 	var ve *task.ValidationError
 	var sve *settings.ValidationError
 	var cve *chat.ValidationError
+	var oe *task.OpenSubtasksError
 	switch {
+	case errors.As(err, &oe):
+		writeError(w, http.StatusConflict, "open_subtasks", "还有未完成的子任务，先完成或删除它们")
+	case errors.Is(err, task.ErrDepthLimit):
+		writeError(w, http.StatusBadRequest, "depth_limit", "子任务下不能再建子任务（最多两级）")
 	case errors.As(err, &ve):
 		writeError(w, http.StatusBadRequest, "invalid", ve.Message)
 	case errors.As(err, &sve):

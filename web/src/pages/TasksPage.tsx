@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Input } from "@heroui/react";
 import { errorMessage, type APIClient, type Task } from "../lib/api";
 
+type TaskPatch = { id: number; patch: { title?: string; done?: boolean } };
+
 export default function TasksPage({ client }: { client: APIClient }) {
   const queryClient = useQueryClient();
   const [title, setTitle] = useState("");
@@ -17,7 +19,8 @@ export default function TasksPage({ client }: { client: APIClient }) {
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["tasks"] });
 
   const addMutation = useMutation({
-    mutationFn: () => client.createTask(title),
+    mutationFn: ({ title, parentId }: { title: string; parentId?: number }) =>
+      client.createTask(title, parentId),
     onSuccess: () => {
       setTitle("");
       setError("");
@@ -27,8 +30,7 @@ export default function TasksPage({ client }: { client: APIClient }) {
   });
 
   const updateMutation = useMutation({
-    mutationFn: ({ id, patch }: { id: number; patch: { title?: string; done?: boolean } }) =>
-      client.updateTask(id, patch),
+    mutationFn: ({ id, patch }: TaskPatch) => client.updateTask(id, patch),
     onSuccess: () => setError(""),
     onError: (err: unknown) => {
       setError(errorMessage(err));
@@ -45,11 +47,7 @@ export default function TasksPage({ client }: { client: APIClient }) {
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!title.trim()) return;
-    addMutation.mutate();
-  }
-
-  function toggle(task: Task) {
-    updateMutation.mutate({ id: task.id, patch: { done: !task.done } });
+    addMutation.mutate({ title });
   }
 
   function rename(task: Task) {
@@ -58,13 +56,27 @@ export default function TasksPage({ client }: { client: APIClient }) {
     updateMutation.mutate({ id: task.id, patch: { title: next } });
   }
 
+  function addSubtask(task: Task) {
+    const next = prompt(`给「${task.title}」添加子任务`)?.trim();
+    if (!next) return;
+    addMutation.mutate({ title: next, parentId: task.id });
+  }
+
   function remove(task: Task) {
-    if (!confirm(`永久删除「${task.title}」？`)) return;
+    const label = task.parent_id ? "子任务" : "任务（含其全部子任务）";
+    if (!confirm(`永久删除${label}「${task.title}」？`)) return;
     deleteMutation.mutate(task.id);
   }
 
   const items = tasksQuery.data?.items ?? [];
-  const open = items.filter((t) => !t.done).length;
+  const countAll = (t: Task): number => 1 + (t.subtasks?.length ?? 0);
+  const total = items.reduce((sum, t) => sum + countAll(t), 0);
+  const open =
+    items.reduce(
+      (sum, t) =>
+        sum + (t.done ? 0 : 1) + (t.subtasks?.filter((st) => !st.done).length ?? 0),
+      0,
+    );
 
   return (
     <div className="space-y-5">
@@ -75,7 +87,11 @@ export default function TasksPage({ client }: { client: APIClient }) {
           value={title}
           onChange={(event) => setTitle(event.target.value)}
         />
-        <Button type="submit" variant="primary" isDisabled={!title.trim() || addMutation.isPending}>
+        <Button
+          type="submit"
+          variant="primary"
+          isDisabled={!title.trim() || addMutation.isPending}
+        >
           {addMutation.isPending ? "添加中…" : "添加"}
         </Button>
       </form>
@@ -100,30 +116,34 @@ export default function TasksPage({ client }: { client: APIClient }) {
           {query ? "没有匹配的任务" : "还没有任务，先添加一个吧"}
         </p>
       ) : (
-        <ul className="divide-y divide-border rounded-xl border border-border bg-surface">
+        <ul className="space-y-2">
           {items.map((task) => (
-            <li key={task.id} className="flex items-center gap-3 px-4 py-3">
-              <input
-                type="checkbox"
-                checked={task.done}
-                onChange={() => toggle(task)}
-                className="size-4 accent-[var(--heroui-primary)]"
-                aria-label={task.done ? "标记为未完成" : "标记为已完成"}
+            <li
+              key={task.id}
+              className="rounded-xl border border-border bg-surface"
+            >
+              <TaskRow
+                task={task}
+                onUpdate={updateMutation.mutate}
+                onDelete={() => remove(task)}
+                onRename={() => rename(task)}
+                onAddSubtask={() => addSubtask(task)}
               />
-              <span
-                className={`flex-1 break-words text-sm ${
-                  task.done ? "text-muted line-through" : ""
-                }`}
-              >
-                {task.title}
-              </span>
-              <span className="text-xs text-muted">#{task.id}</span>
-              <Button size="sm" variant="ghost" onPress={() => rename(task)}>
-                改名
-              </Button>
-              <Button size="sm" variant="ghost" onPress={() => remove(task)}>
-                删除
-              </Button>
+              {task.subtasks?.length ? (
+                <ul className="space-y-1 border-t border-border px-3 py-2 pl-8">
+                  {task.subtasks.map((sub) => (
+                    <li key={sub.id}>
+                      <TaskRow
+                        task={sub}
+                        compact
+                        onUpdate={updateMutation.mutate}
+                        onDelete={() => remove(sub)}
+                        onRename={() => rename(sub)}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
             </li>
           ))}
         </ul>
@@ -131,9 +151,54 @@ export default function TasksPage({ client }: { client: APIClient }) {
 
       {items.length > 0 ? (
         <p className="text-xs text-muted">
-          共 {items.length} 条，未完成 {open} 条
+          共 {total} 条，未完成 {open} 条
         </p>
       ) : null}
+    </div>
+  );
+}
+
+function TaskRow({
+  task,
+  compact = false,
+  onUpdate,
+  onDelete,
+  onRename,
+  onAddSubtask,
+}: {
+  task: Task;
+  compact?: boolean;
+  onUpdate: (input: TaskPatch) => void;
+  onDelete: () => void;
+  onRename: () => void;
+  onAddSubtask?: () => void;
+}) {
+  return (
+    <div className={`flex items-center gap-3 ${compact ? "py-1.5" : "px-3 py-2.5"}`}>
+      <input
+        type="checkbox"
+        checked={task.done}
+        onChange={() => onUpdate({ id: task.id, patch: { done: !task.done } })}
+        className="size-4 accent-[var(--heroui-primary)]"
+        aria-label={task.done ? "标记为未完成" : "标记为已完成"}
+      />
+      <span
+        className={`flex-1 break-words text-sm ${task.done ? "text-muted line-through" : ""}`}
+      >
+        {task.title}
+        <span className="ml-2 text-xs text-muted">#{task.id}</span>
+      </span>
+      {onAddSubtask ? (
+        <Button size="sm" variant="ghost" onPress={onAddSubtask}>
+          + 子任务
+        </Button>
+      ) : null}
+      <Button size="sm" variant="ghost" onPress={onRename}>
+        改名
+      </Button>
+      <Button size="sm" variant="ghost" onPress={onDelete}>
+        删除
+      </Button>
     </div>
   );
 }

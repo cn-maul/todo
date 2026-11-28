@@ -2,10 +2,12 @@
 
 export interface Task {
   id: number;
+  parent_id?: number;
   title: string;
   done: boolean;
   created_at: string;
   updated_at: string;
+  subtasks?: Task[];
 }
 
 export interface TaskList {
@@ -31,13 +33,17 @@ export interface ChatMessage {
 export interface LLMSettings {
   endpoint: string;
   model: string;
+  protocol: string;
   has_key: boolean;
 }
+
+export const LLM_PROTOCOLS = ["auto", "openai-chat", "openai-responses", "anthropic"] as const;
 
 export interface LLMSettingsInput {
   endpoint: string;
   model: string;
   api_key?: string;
+  protocol?: string;
 }
 
 export class APIError extends Error {
@@ -101,8 +107,12 @@ export class APIClient {
     const q = query?.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
     return this.request("GET", `/api/v1/tasks${q}`) as Promise<TaskList>;
   }
-  createTask(title: string): Promise<Task> {
-    return this.request("POST", "/api/v1/tasks", { title }) as Promise<Task>;
+  createTask(title: string, parentId?: number): Promise<Task> {
+    return this.request(
+      "POST",
+      "/api/v1/tasks",
+      parentId ? { title, parent_id: parentId } : { title },
+    ) as Promise<Task>;
   }
   updateTask(id: number, patch: { title?: string; done?: boolean }): Promise<Task> {
     return this.request("PATCH", `/api/v1/tasks/${id}`, patch) as Promise<Task>;

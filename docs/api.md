@@ -22,12 +22,15 @@ GET /health
 ## 任务
 
 字段：`id`（整数）、`title`（1–200 字符）、`done`（布尔）、`created_at`、`updated_at`（RFC3339 UTC）。
+任务最多两级：顶级任务可有子任务（`parent_id` 指向父任务），子任务下不能再建子任务。
+父任务有未完成子任务时无法标记完成（409 `open_subtasks`）；删除父任务会级联删除其子任务。
+列表返回树形结构（子任务嵌套在 `subtasks` 字段）。
 
 ```
 GET    /api/v1/tasks?q=关键词      列表；未完成在前，其余按 updated_at 倒序
-POST   /api/v1/tasks               {"title": "买牛奶"}                    → 201
+POST   /api/v1/tasks               {"title": "买牛奶"} 或 {"title": "刷墙", "parent_id": 1}  → 201
 PATCH  /api/v1/tasks/{id}          {"title": "...", "done": true}  只传要改的字段 → 200
-DELETE /api/v1/tasks/{id}          永久删除                               → 204
+DELETE /api/v1/tasks/{id}          永久删除（级联删除子任务）              → 204
 ```
 
 示例：
@@ -64,8 +67,11 @@ POST   /api/v1/chat/sessions/{id}/messages         {"content": "帮我建个买�
 
 ```
 GET    /api/v1/settings/llm    → 200 {"endpoint":"...","model":"...","has_key":true}
-PUT    /api/v1/settings/llm    {"endpoint":"https://api.example.com/v1","model":"...","api_key":"sk-..."}
-                               api_key 留空表示沿用已保存的 Key；保存时会探测 Endpoint → 200
+PUT    /api/v1/settings/llm    {"endpoint":"https://api.example.com/v1","model":"...","api_key":"sk-...","protocol":"auto"}
+                               api_key 留空表示沿用已保存的 Key → 200
+                               protocol: "auto"（默认，探测 Endpoint 自动判定）或手动指定
+                               openai-chat / openai-responses / anthropic。自动探测失败会
+                               默认 openai-chat；若对话报 401/404，手动指定正确协议即可。
 DELETE /api/v1/settings/llm    清除配置 → 204
 ```
 

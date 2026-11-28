@@ -4,7 +4,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { APIClient } from "./lib/api";
 import { clearToken, loadToken, saveToken } from "./lib/token";
 import ConnectPage from "./pages/ConnectPage";
-import ChatPage from "./pages/ChatPage";
 import SettingsPage from "./pages/SettingsPage";
 import TasksPage from "./pages/TasksPage";
 import PageShell from "./components/PageShell";
@@ -46,11 +45,10 @@ export default function App() {
   }
 
   return (
-    <PageShell onLogout={handleLogout}>
+    <PageShell client={client} onLogout={handleLogout}>
       <Routes>
         <Route path="/" element={<Navigate to="/tasks" replace />} />
         <Route path="/tasks" element={<TasksPage client={client} />} />
-        <Route path="/chat" element={<ChatPage client={client} />} />
         <Route path="/settings" element={<SettingsPage client={client} />} />
         <Route path="*" element={<Navigate to="/tasks" replace />} />
       </Routes>

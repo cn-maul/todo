@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Input } from "@heroui/react";
 import { errorMessage, type APIClient, type ChatMessage } from "../lib/api";
 
-export default function ChatPage({ client }: { client: APIClient }) {
+export default function ChatPanel({ client }: { client: APIClient }) {
   const queryClient = useQueryClient();
   const [content, setContent] = useState("");
   const [error, setError] = useState("");
@@ -72,8 +72,8 @@ export default function ChatPage({ client }: { client: APIClient }) {
     messagesQuery.data?.items ?? [];
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center gap-2">
+    <div className="flex h-full flex-col gap-3">
+      <div className="flex flex-wrap items-center gap-1.5">
         <select
           value={sessionId ?? ""}
           onChange={(event) => setSessionId(Number(event.target.value))}
@@ -114,7 +114,7 @@ export default function ChatPage({ client }: { client: APIClient }) {
           还没有会话，点「新建会话」开始和 AI 对话管理任务。
         </p>
       ) : (
-        <div className="flex min-h-[40vh] flex-col gap-3 rounded-xl border border-border bg-surface p-4">
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-2">
           {messagesQuery.isLoading ? (
             <p className="py-8 text-center text-sm text-muted">加载中…</p>
           ) : (
