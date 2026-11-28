@@ -5,7 +5,7 @@ NPM ?= npm
 # ./... — enumerate the packages we own.
 PKGS := ./cmd/... ./internal/... ./web
 
-.PHONY: all web web-deps build start run test vet lint fmt clean-web clean
+.PHONY: all web web-deps build start run test vet lint fmt clean
 
 all: build
 
@@ -18,7 +18,7 @@ web:
 
 build: web
 	$(GO) build -trimpath \
-		-ldflags "-s -w -X github.com/cn-maul/todo/internal/buildinfo.Version=$$(git describe --tags --always --dirty 2>/dev/null || echo 0.4.0-m3)" \
+		-ldflags "-s -w -X github.com/cn-maul/todo/internal/buildinfo.Version=$$(git describe --tags --always --dirty 2>/dev/null || echo 1.0.0)" \
 		-o bin/todo ./cmd/todo
 
 # Build web + binary, then serve (Ctrl+C to stop).
@@ -39,10 +39,6 @@ lint:
 
 fmt:
 	gofmt -w cmd internal web/embed.go
-
-clean-web:
-	rm -rf web/dist/assets web/dist/index.html
-	@touch web/dist/.gitkeep
 
 clean:
 	rm -rf bin web/dist/assets web/dist/index.html

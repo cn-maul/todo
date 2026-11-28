@@ -72,7 +72,8 @@ func env(key, fallback string) string {
 	return fallback
 }
 
-func parseLevel(v string) (slog.Level, error) {	switch v {
+func parseLevel(v string) (slog.Level, error) {
+	switch v {
 	case "debug", "DEBUG":
 		return slog.LevelDebug, nil
 	case "info", "INFO":

@@ -1,8 +1,8 @@
 package chat
 
 import (
-	"context"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 

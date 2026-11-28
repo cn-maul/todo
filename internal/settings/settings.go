@@ -92,9 +92,15 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (Public, error) {
 		return Public{}, &ValidationError{Field: "api_key", Message: "api_key is too long"}
 	}
 
-	probe, err := rosetta.DetectClient(ctx,
-		rosetta.WithEndpoint(endpoint),
-		rosetta.WithAPIKey(key))
+	probeOpts := []rosetta.Option{rosetta.WithEndpoint(endpoint)}
+	if key != "" {
+		probeOpts = append(probeOpts, rosetta.WithAPIKey(key))
+	} else {
+		// rosetta requires a non-empty key; key-less endpoints (local
+		// Ollama etc.) get a placeholder.
+		probeOpts = append(probeOpts, rosetta.WithAPIKey("-"))
+	}
+	probe, err := rosetta.DetectClient(ctx, probeOpts...)
 	if err != nil {
 		return Public{}, &UpstreamError{Message: "无法连接该 Endpoint：" + sanitize(err.Error())}
 	}
@@ -132,8 +138,12 @@ func (s *Service) ChatClient(ctx context.Context) (*rosetta.Client, string, erro
 	}
 	opts := []rosetta.Option{
 		rosetta.WithEndpoint(row.Endpoint),
-		rosetta.WithAPIKey(row.APIKey),
 		rosetta.WithTimeout(clientTimeout),
+	}
+	if row.APIKey != "" {
+		opts = append(opts, rosetta.WithAPIKey(row.APIKey))
+	} else {
+		opts = append(opts, rosetta.WithAPIKey("-"))
 	}
 	if row.Protocol != "" {
 		opts = append(opts, rosetta.WithProtocol(rosetta.Protocol(row.Protocol)))
