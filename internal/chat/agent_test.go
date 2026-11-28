@@ -112,11 +112,11 @@ func TestAgentCreateAndDeleteConfirmation(t *testing.T) {
 		t.Fatal(err)
 	}
 	events := &collector{}
-	turn, err := svc.BeginTurn(ctx, session.ID, "帮我建一个任务")
+	turn, err := svc.BeginTurn(ctx, session.ID, "帮我建一个任务", "")
 	if err != nil {
 		t.Fatalf("BeginTurn: %v", err)
 	}
-	if _, err := svc.BeginTurn(ctx, session.ID, "第二条"); !errors.Is(err, ErrBusy) {
+	if _, err := svc.BeginTurn(ctx, session.ID, "第二条", ""); !errors.Is(err, ErrBusy) {
 		t.Fatalf("concurrent turn error = %v, want ErrBusy", err)
 	}
 	if err := turn.Run(events); err != nil {
@@ -127,13 +127,16 @@ func TestAgentCreateAndDeleteConfirmation(t *testing.T) {
 	if events.count("task") != 1 || events.first("task")["action"] != "created" {
 		t.Fatalf("unexpected create events: %+v", events.events)
 	}
+	if usage := events.first("usage"); usage == nil || usage["prompt_tokens"] == float64(0) {
+		t.Fatalf("missing usage event: %+v", events.events)
+	}
 	created, err := tasks.Get(ctx, "T001")
 	if err != nil || created.Title != "测试任务" {
 		t.Fatalf("task not created: %+v err=%v", created, err)
 	}
 
 	events = &collector{}
-	turn, err = svc.BeginTurn(ctx, session.ID, "删除 T001")
+	turn, err = svc.BeginTurn(ctx, session.ID, "删除 T001", "")
 	if err != nil {
 		t.Fatalf("BeginTurn delete: %v", err)
 	}
@@ -153,7 +156,7 @@ func TestAgentCreateAndDeleteConfirmation(t *testing.T) {
 	if current, _ := tasks.Get(ctx, "T001"); current.DeletedAt != nil {
 		t.Fatal("task was deleted before confirmation")
 	}
-	if _, err := svc.BeginTurn(ctx, session.ID, "另一条"); err == nil {
+	if _, err := svc.BeginTurn(ctx, session.ID, "另一条", ""); err == nil {
 		t.Fatal("new message should be blocked while an action is pending")
 	} else {
 		var awaiting *ErrAwaitingConfirmation
@@ -223,7 +226,7 @@ func TestAgentCompleteRejectsWithOpenSubtasks(t *testing.T) {
 		t.Fatal(err)
 	}
 	events := &collector{}
-	turn, err := svc.BeginTurn(ctx, session.ID, "完成 T001")
+	turn, err := svc.BeginTurn(ctx, session.ID, "完成 T001", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,6 +256,68 @@ func TestAgentCompleteRejectsWithOpenSubtasks(t *testing.T) {
 	}
 	if events.first("done")["stop_reason"] != "end_turn" {
 		t.Fatalf("rejection did not resume the loop: %+v", events.events)
+	}
+}
+
+func TestCompleteTaskIgnoresModelForce(t *testing.T) {
+	svc, tasks, _, cleanup := newTestChat(t, fakeToolServer)
+	defer cleanup()
+	ctx := context.Background()
+
+	item, err := tasks.Create(ctx, task.CreateInput{Title: "带子任务"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tasks.AddSubtask(ctx, item.Ref, task.SubtaskInput{Title: "未完成"}, "user"); err != nil {
+		t.Fatal(err)
+	}
+
+	session, err := svc.CreateSession(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := svc.BeginTurn(ctx, session.ID, "完成 T001", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer turn.Close()
+
+	exec, err := turn.executeTool(ctx, "complete_task", json.RawMessage(`{"ref":"T001"}`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exec.Confirm == nil {
+		t.Fatalf("expected confirmation, got %+v", exec)
+	}
+
+	exec, err = turn.executeTool(ctx, "complete_task", json.RawMessage(`{"ref":"T001","force":true}`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exec.Result.OK || exec.Result.Error != "invalid_arguments" {
+		t.Fatalf("model-supplied force was accepted: %+v", exec)
+	}
+	current, err := tasks.Get(ctx, item.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status == task.StatusDone {
+		t.Fatal("model-supplied force changed the task state")
+	}
+
+	exec, err = turn.executeTool(ctx, "complete_task", json.RawMessage(`{"ref":"T001"}`), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exec.Result.OK {
+		t.Fatalf("confirmed completion failed: %+v", exec)
+	}
+	current, err = tasks.Get(ctx, item.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != task.StatusDone {
+		t.Fatalf("confirmed completion did not run: %+v", current)
 	}
 }
 
@@ -294,6 +359,8 @@ func fakeToolServer(w http.ResponseWriter, r *http.Request) {
 	name, args := "create_task", `{"title":"测试任务","next_step":"验证"}`
 	if strings.Contains(text, "删除") {
 		name, args = "delete_task", `{"ref":"T001","reason":"测试删除"}`
+	} else if strings.Contains(text, "取消") {
+		name, args = "cancel_task", `{"ref":"T001","reason":"测试取消"}`
 	} else if strings.Contains(text, "完成") {
 		name, args = "complete_task", `{"ref":"T001"}`
 	}
@@ -340,4 +407,217 @@ func writeChunk(w http.ResponseWriter, delta map[string]any, finish any, usage m
 	}
 	raw, _ := json.Marshal(payload)
 	_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+}
+
+func TestHealOrphanToolCalls(t *testing.T) {
+	history := []Message{
+		{Role: "user", Content: "建一个任务"},
+		{Role: "assistant", ToolCalls: []StoredToolCall{
+			{ID: "call_done", Name: "create_task", Arguments: "{}"},
+			{ID: "call_orphan", Name: "delete_task", Arguments: "{}"},
+		}},
+		{Role: "tool", ToolCallID: "call_done", Content: `{"ok":true}`},
+	}
+
+	healed := healOrphanToolCalls(history)
+	if len(healed) != 4 {
+		t.Fatalf("healed length = %d, want 4: %+v", len(healed), healed)
+	}
+	var orphan *Message
+	for i := range healed {
+		if healed[i].Role == "tool" && healed[i].ToolCallID == "call_orphan" {
+			orphan = &healed[i]
+		}
+	}
+	if orphan == nil || orphan.Content == "" {
+		t.Fatalf("missing synthetic result: %+v", healed)
+	}
+
+	// Healing must be idempotent.
+	again := healOrphanToolCalls(healed)
+	if len(again) != len(healed) {
+		t.Fatalf("second heal changed length: %d -> %d", len(healed), len(again))
+	}
+
+	// A tool_call stored only in Blocks is healed as well.
+	blocks := []Message{
+		{Role: "assistant", Blocks: []StoredBlock{
+			{Type: "tool_call", ToolCallID: "call_block", ToolName: "create_task", Arguments: "{}"},
+		}},
+	}
+	if got := healOrphanToolCalls(blocks); len(got) != 2 || got[1].ToolCallID != "call_block" {
+		t.Fatalf("block tool_call not healed: %+v", got)
+	}
+}
+
+func TestCancelTaskRequiresConfirmation(t *testing.T) {
+	svc, tasks, _, cleanup := newTestChat(t, fakeToolServer)
+	defer cleanup()
+	ctx := context.Background()
+
+	item, err := tasks.Create(ctx, task.CreateInput{Title: "要取消的任务"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := svc.CreateSession(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := &collector{}
+	turn, err := svc.BeginTurn(ctx, session.ID, "取消 T001", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := turn.Run(events); err != nil {
+		t.Fatal(err)
+	}
+	turn.Close()
+
+	confirm := events.first("confirm")
+	if confirm == nil || confirm["tool"] != "cancel_task" {
+		t.Fatalf("cancel_task did not require confirmation: %+v", events.events)
+	}
+	current, err := tasks.Get(ctx, item.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status == task.StatusCancelled {
+		t.Fatal("task was cancelled before confirmation")
+	}
+
+	actionID, _ := confirm["action_id"].(string)
+	events = &collector{}
+	turn, err = svc.BeginConfirm(ctx, actionID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := turn.Confirm(events); err != nil {
+		t.Fatal(err)
+	}
+	turn.Close()
+
+	current, err = tasks.Get(ctx, item.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != task.StatusCancelled {
+		t.Fatalf("confirmed cancel did not run: %+v", current)
+	}
+}
+
+func TestDuplicateChatRequest(t *testing.T) {
+	svc, _, _, cleanup := newTestChat(t, fakeToolServer)
+	defer cleanup()
+	ctx := context.Background()
+
+	session, err := svc.CreateSession(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := svc.BeginTurn(ctx, session.ID, "只发一次", "req-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn.Close()
+
+	if _, err := svc.BeginTurn(ctx, session.ID, "只发一次", "req-1"); !errors.Is(err, ErrDuplicateRequest) {
+		t.Fatalf("duplicate request error = %v, want ErrDuplicateRequest", err)
+	}
+	turn, err = svc.BeginTurn(ctx, session.ID, "第二条", "req-2")
+	if err != nil {
+		t.Fatalf("new request id rejected: %v", err)
+	}
+	turn.Close()
+
+	history, err := svc.ListMessages(ctx, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userMessages := 0
+	for _, message := range history {
+		if message.Role == "user" {
+			userMessages++
+		}
+	}
+	if userMessages != 2 {
+		t.Fatalf("user messages = %d, want 2 (duplicate must not persist)", userMessages)
+	}
+}
+
+func TestSetSubtaskDoneRequiresExplicitFlag(t *testing.T) {
+	svc, tasks, _, cleanup := newTestChat(t, fakeToolServer)
+	defer cleanup()
+	ctx := context.Background()
+
+	item, err := tasks.Create(ctx, task.CreateInput{Title: "带子任务"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tasks.AddSubtask(ctx, item.Ref, task.SubtaskInput{Title: "子任务"}, "user"); err != nil {
+		t.Fatal(err)
+	}
+	session, err := svc.CreateSession(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := svc.BeginTurn(ctx, session.ID, "检查子任务", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer turn.Close()
+
+	exec, err := turn.executeTool(ctx, "set_subtask_done", json.RawMessage(`{"subtask_id":1}`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exec.Result.OK || exec.Result.Error != "invalid_arguments" {
+		t.Fatalf("missing done was accepted: %+v", exec)
+	}
+	current, err := tasks.Get(ctx, item.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(current.Subtasks) != 1 || current.Subtasks[0].Done {
+		t.Fatalf("subtask state changed: %+v", current.Subtasks)
+	}
+
+	exec, err = turn.executeTool(ctx, "set_subtask_done", json.RawMessage(`{"subtask_id":1,"done":true}`), false)
+	if err != nil || !exec.Result.OK {
+		t.Fatalf("explicit done failed: %+v err=%v", exec, err)
+	}
+}
+
+func TestReopenTaskTool(t *testing.T) {
+	svc, tasks, _, cleanup := newTestChat(t, fakeToolServer)
+	defer cleanup()
+	ctx := context.Background()
+
+	item, err := tasks.Create(ctx, task.CreateInput{Title: "重开"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tasks.Complete(ctx, item.Ref, false, "user"); err != nil {
+		t.Fatal(err)
+	}
+	session, err := svc.CreateSession(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := svc.BeginTurn(ctx, session.ID, "重开任务", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer turn.Close()
+
+	exec, err := turn.executeTool(ctx, "reopen_task", json.RawMessage(`{"ref":"T001"}`), false)
+	if err != nil || !exec.Result.OK {
+		t.Fatalf("reopen tool failed: %+v err=%v", exec, err)
+	}
+	current, err := tasks.Get(ctx, item.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != task.StatusTodo {
+		t.Fatalf("task not reopened: %+v", current)
+	}
 }

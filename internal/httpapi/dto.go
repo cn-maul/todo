@@ -46,8 +46,9 @@ type auditLogJSON struct {
 }
 
 type auditLogListJSON struct {
-	Items []auditLogJSON `json:"items"`
-	Count int            `json:"count"`
+	Items   []auditLogJSON `json:"items"`
+	Count   int            `json:"count"`
+	HasMore bool           `json:"has_more"`
 }
 
 func toSubtaskJSON(st task.Subtask) subtaskJSON {

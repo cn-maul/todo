@@ -4,6 +4,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 
@@ -20,7 +21,15 @@ func Open(path string) (*sql.DB, error) {
 		return nil, fmt.Errorf("create database directory: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", "file:"+path)
+	// busy_timeout and foreign_keys are per-connection; put them in the DSN so
+	// they survive the driver opening a replacement connection. journal_mode is
+	// persisted in the file and synchronous is set per connection below.
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     path,
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
@@ -29,8 +38,6 @@ func Open(path string) (*sql.DB, error) {
 
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA foreign_keys=ON;",
 		"PRAGMA synchronous=NORMAL;",
 	}
 	for _, p := range pragmas {

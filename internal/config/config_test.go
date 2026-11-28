@@ -3,11 +3,13 @@ package config
 import (
 	"log/slog"
 	"testing"
+	"time"
 )
 
 var allEnv = []string{
 	"TODO_LISTEN", "TODO_DATA_DIR", "TODO_TOKEN", "TODO_MASTER_KEY",
 	"TODO_MAX_ITERATIONS", "TODO_ALLOW_HTTP_LLM", "TODO_LOG_LEVEL",
+	"TODO_RATE_LIMIT_CHAT",
 	"ROSETTA_ENDPOINT", "ROSETTA_API_KEY", "ROSETTA_MODEL", "ROSETTA_PROTOCOL",
 }
 
@@ -82,5 +84,49 @@ func TestLoadRejectsBadValues(t *testing.T) {
 				t.Fatalf("Load accepted %s=%q", key, value)
 			}
 		})
+	}
+}
+
+func TestParseRateLimit(t *testing.T) {
+	good := map[string]RateLimit{
+		"10/min": {Count: 10, Per: time.Minute},
+		"5/sec":  {Count: 5, Per: time.Second},
+		"2/hour": {Count: 2, Per: time.Hour},
+		" OFF ":  {},
+		"":       {},
+	}
+	for spec, want := range good {
+		got, err := ParseRateLimit(spec)
+		if err != nil {
+			t.Fatalf("ParseRateLimit(%q): %v", spec, err)
+		}
+		if got != want {
+			t.Errorf("ParseRateLimit(%q) = %+v, want %+v", spec, got, want)
+		}
+	}
+	for _, spec := range []string{"10", "0/min", "-1/min", "10/day", "x/min"} {
+		if _, err := ParseRateLimit(spec); err == nil {
+			t.Errorf("ParseRateLimit(%q) accepted an invalid spec", spec)
+		}
+	}
+}
+
+func TestLoadRejectsBadRateLimit(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("TODO_RATE_LIMIT_CHAT", "10/day")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load accepted an invalid TODO_RATE_LIMIT_CHAT")
+	}
+}
+
+func TestLoadRateLimitDefault(t *testing.T) {
+	clearEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl, err := ParseRateLimit(cfg.RateLimitChat)
+	if err != nil || rl.Count != 10 || rl.Per != time.Minute {
+		t.Fatalf("default rate limit = %+v err=%v", rl, err)
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 )
 
 const (
@@ -24,6 +26,45 @@ type LLMBootstrap struct {
 	APIKey   string
 	Model    string
 	Protocol string
+}
+
+// RateLimit is a simple token-bucket budget: Count requests per Per period.
+// The zero value disables limiting.
+type RateLimit struct {
+	Count int
+	Per   time.Duration
+}
+
+// Enabled reports whether the budget allows any request at all.
+func (r RateLimit) Enabled() bool { return r.Count > 0 && r.Per > 0 }
+
+// ParseRateLimit parses "N/sec", "N/min", "N/hour" (short forms accepted).
+// An empty spec or "off" disables the limit and returns the zero value.
+func ParseRateLimit(spec string) (RateLimit, error) {
+	spec = strings.ToLower(strings.TrimSpace(spec))
+	if spec == "" || spec == "off" || spec == "0" {
+		return RateLimit{}, nil
+	}
+	countText, unit, ok := strings.Cut(spec, "/")
+	if !ok {
+		return RateLimit{}, fmt.Errorf("rate limit %q must look like 10/min", spec)
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(countText))
+	if err != nil || count <= 0 || count > 100000 {
+		return RateLimit{}, fmt.Errorf("rate limit %q has an invalid count", spec)
+	}
+	var per time.Duration
+	switch strings.TrimSpace(unit) {
+	case "s", "sec", "second", "seconds":
+		per = time.Second
+	case "m", "min", "minute", "minutes":
+		per = time.Minute
+	case "h", "hour", "hours":
+		per = time.Hour
+	default:
+		return RateLimit{}, fmt.Errorf("rate limit %q has an unknown unit (use sec, min or hour)", spec)
+	}
+	return RateLimit{Count: count, Per: per}, nil
 }
 
 // Config is the fully resolved runtime configuration.
@@ -89,6 +130,9 @@ func Load() (Config, error) {
 			return cfg, fmt.Errorf("TODO_ALLOW_HTTP_LLM must be a boolean, got %q", v)
 		}
 		cfg.AllowHTTPLLM = b
+	}
+	if _, err := ParseRateLimit(cfg.RateLimitChat); err != nil {
+		return cfg, fmt.Errorf("TODO_RATE_LIMIT_CHAT: %w", err)
 	}
 	if v := os.Getenv("TODO_LOG_LEVEL"); v != "" {
 		level, err := parseLevel(v)

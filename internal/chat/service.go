@@ -28,6 +28,7 @@ const (
 	toolResultLimit     = 50
 	pendingTTL          = 10 * time.Minute
 	titleRunes          = 40
+	maxRequestIDRunes   = 128
 )
 
 // Service owns chat persistence and in-flight generations.
@@ -148,14 +149,25 @@ func (s *Service) ListMessages(ctx context.Context, sessionID int64) ([]Message,
 	return s.loadHistory(ctx, sessionID)
 }
 
-// BeginTurn validates a new user message and reserves the session.
-func (s *Service) BeginTurn(ctx context.Context, sessionID int64, content string) (*Turn, error) {
+// BeginTurn validates a new user message and reserves the session. requestID
+// is an optional client-generated idempotency key: reusing it in the same
+// session returns ErrDuplicateRequest instead of writing the message twice.
+func (s *Service) BeginTurn(ctx context.Context, sessionID int64, content, requestID string) (*Turn, error) {
 	content = strings.TrimSpace(content)
 	if content == "" {
 		return nil, invalid("content", "is required")
 	}
 	if runeLen(content) > maxContentRunes {
 		return nil, invalid("content", fmt.Sprintf("must be at most %d characters", maxContentRunes))
+	}
+	requestID = strings.TrimSpace(requestID)
+	if runeLen(requestID) > maxRequestIDRunes {
+		return nil, invalid("request_id", fmt.Sprintf("must be at most %d characters", maxRequestIDRunes))
+	}
+	for _, r := range requestID {
+		if r < 0x20 || r == 0x7f {
+			return nil, invalid("request_id", "must not contain control characters")
+		}
 	}
 	if _, err := s.GetSession(ctx, sessionID); err != nil {
 		return nil, err
@@ -188,16 +200,78 @@ func (s *Service) BeginTurn(ctx context.Context, sessionID int64, content string
 	turn.client = client
 	turn.config = resolved
 
-	msgID, err := s.insertMessage(turn.ctx, sessionID, "user", content, nil, "", "done")
+	msgID, err := s.insertUserTurn(turn.ctx, sessionID, content, requestID)
 	if err != nil {
 		return nil, err
 	}
 	turn.userMessageID = msgID
-	if err := s.touchSession(turn.ctx, sessionID, content); err != nil {
-		return nil, err
-	}
 	ok = true
 	return turn, nil
+}
+
+// insertUserTurn writes the user message and, when request_id is set, its
+// idempotency record in one transaction. The unique index resolves concurrent
+// retries: exactly one inserts, the other gets ErrDuplicateRequest.
+func (s *Service) insertUserTurn(ctx context.Context, sessionID int64, content, requestID string) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := task.Now()
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO chat_messages
+		     (session_id, role, content, tool_calls, content_blocks, tool_call_id, status, created_at)
+		 VALUES (?, 'user', ?, '[]', '[]', '', 'done', ?)`,
+		sessionID, content, now)
+	if err != nil {
+		return 0, err
+	}
+	msgID, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if requestID != "" {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO chat_requests (session_id, request_id, message_id, created_at)
+			 VALUES (?, ?, ?, ?)`,
+			sessionID, requestID, msgID, now); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+				return 0, ErrDuplicateRequest
+			}
+			return 0, err
+		}
+	}
+
+	title := truncateRunes(content, titleRunes)
+	if title != content {
+		title += "…"
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE chat_sessions
+		 SET title = CASE WHEN title = '' OR title = ? THEN ? ELSE title END,
+		     updated_at = ?
+		 WHERE id = ?`,
+		defaultSessionTitle, title, now, sessionID); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return msgID, nil
+}
+
+// PendingForSession returns the pending confirmation for a session, expiring
+// stale ones first. It lets a client that lost local state recover the card.
+func (s *Service) PendingForSession(ctx context.Context, sessionID int64) (*PendingAction, error) {
+	if _, err := s.GetSession(ctx, sessionID); err != nil {
+		return nil, err
+	}
+	if err := s.expireActions(ctx); err != nil {
+		return nil, err
+	}
+	return s.pendingForSession(ctx, sessionID)
 }
 
 // BeginConfirm reserves a session to resolve a pending action.
@@ -267,6 +341,9 @@ func (s *Service) Cancel(sessionID int64) bool {
 	turn.cancel()
 	return true
 }
+
+// SessionID reports which conversation this turn belongs to.
+func (t *Turn) SessionID() int64 { return t.sessionID }
 
 // Close releases the session lock.
 func (t *Turn) Close() {

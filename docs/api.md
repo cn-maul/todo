@@ -60,7 +60,9 @@ curl -s https://todo.example.com/api/v1/meta -H "Authorization: Bearer $TODO_TOK
 | POST | `/tasks/{ref}/unblock` | 解除受阻 |
 | POST | `/tasks/{ref}/cancel` | 取消 `{reason}` |
 | DELETE | `/tasks/{ref}` | 软删除 |
-| POST | `/tasks/{ref}/restore` | 恢复 |
+| DELETE | `/tasks/{ref}/purge` | 永久删除（仅限已软删除任务） |
+| POST | `/tasks/{ref}/restore` | 恢复软删除 |
+| POST | `/tasks/{ref}/reopen` | 重新打开已完成/已取消任务（回到 `todo`） |
 | POST | `/tasks/{ref}/subtasks` | 新建子任务 `{title,sort_order?}` |
 | PATCH | `/subtasks/{id}` | 改 `title?/done?/sort_order?` |
 | DELETE | `/subtasks/{id}` | 删除子任务 |
@@ -72,12 +74,21 @@ curl -s https://todo.example.com/api/v1/meta -H "Authorization: Bearer $TODO_TOK
 
 - `PATCH /tasks/{ref}` 的 `status` 只能在 `active` 与 `todo` 之间切换；
   `done` / `cancelled` 必须走 `complete` / `cancel`，以保留确认与原因。
+- `PATCH /tasks/{ref}` 可带 `expected_updated_at`（加载时拿到的 `updated_at`）。
+  若任务已被其他客户端修改，返回 `409 stale_update`，不会静默覆盖。
+- `POST /tasks/{ref}/reopen` 把 `done` / `cancelled` 任务恢复到 `todo`，清空
+  `completed_at` 与 `cancel_reason`，子任务勾选状态保留。对未结束或已删除的任务
+  返回 `409 conflict`。
 - `block`、`cancel` 的 `reason` 必填；完成时会自动清空受阻原因。
-- 只有 `active` / `todo` 任务能增删改子任务或勾选；已完成/已取消任务只读。
+- 只有 `active` / `todo` 任务能增删改子任务或勾选；已完成/已取消任务只读，
+  如有需要先 `reopen`。
 - 子任务上限 50 条/任务，超限 → `409 subtask_limit`。
 - `ref` 可用 `T009`、`9` 或内部数字 `id`；纯数字优先按编号（`seq`）解析。
 - 删除是软删除，编号永不重用；`GET /tasks/{ref}` 仍返回该任务且
   `deleted_at` 非空，可用于恢复。
+- `DELETE /tasks/{ref}/purge` 只能用于已软删除的任务；它会删除任务与子任务，
+  且不可恢复。历史审计记录保留，但不再关联到该任务，并新增一条 `purged` 记录。
+  对未删除任务调用返回 `409 conflict`。
 - `POST /tasks` 不是幂等接口：移动端网络超时后，先 `GET /tasks?q=标题关键词`
   查重，再决定是否重试，避免重复建任务。
 
@@ -97,6 +108,9 @@ curl -s -X POST https://todo.example.com/api/v1/tasks/T001/complete \
 
 写操作返回完整最新任务对象，可直接替换本地缓存。
 
+请求体按严格模式解码：未知字段、JSON 之后的尾随内容返回 `400 invalid_request`；
+超过 1 MiB 的请求体返回 `413 payload_too_large`。
+
 ### 增量同步
 
 - 全量：`GET /tasks?include_deleted=true`
@@ -107,6 +121,13 @@ curl -s -X POST https://todo.example.com/api/v1/tasks/T001/complete \
 - 子任务增删改也会推进父任务的 `updated_at`。增量同步拿到变化的 `ref` 后，
   再 `GET /tasks/{ref}` 取最新子任务清单。
 
+### 审计日志分页
+
+`GET /logs` 返回 `{items, count, has_more}`。`count` 是**本页条数**，不是总数；
+`has_more` 表示还有更早的记录。取本页最后一条的 `id` 作为下一页的 `before`
+（`id < before`），即可逐页加载。`task` 参数只接受任务编号（`T001`）、`seq`
+或内部数字 id，不接受标题关键词。
+
 ## 4. 聊天（M3，已实现）
 
 | 方法 | 路径 | 说明 |
@@ -114,12 +135,21 @@ curl -s -X POST https://todo.example.com/api/v1/tasks/T001/complete \
 | GET | `/chat/sessions?limit=50` | 会话列表（按最近活动倒序） |
 | POST | `/chat/sessions` | 新建会话；body 可省略，`{"title":"..."}` 可选 |
 | GET | `/chat/sessions/{id}/messages` | 历史消息（按 id 正序） |
-| POST | `/chat/sessions/{id}/messages` | 发消息 `{content}`，返回 SSE |
+| GET | `/chat/sessions/{id}/pending` | 当前待确认操作 `{action: PendingAction \| null}` |
+| POST | `/chat/sessions/{id}/messages` | 发消息 `{content,request_id?}`，返回 SSE |
 | POST | `/chat/confirm` | 确认/拒绝危险操作 `{action_id,approve}`，返回新的 SSE |
 | POST | `/chat/sessions/{id}/cancel` | 中止当前生成，返回 204 |
 
 聊天需要已配置 LLM。消息正文最多 8000 字符；同一会话同时只能有一个生成
-（否则 `409 chat_busy`）。历史消息包含 `user`、`assistant`、`tool` 三种角色；
+（否则 `409 chat_busy`）。发送接口按 Token 限速（`TODO_RATE_LIMIT_CHAT`，
+默认 `10/min`），超限返回 `429 rate_limited` 与 `Retry-After`。
+
+`request_id` 是客户端生成的幂等键（建议 UUID，最多 128 字符）：网络超时后用
+同一个 `request_id` 重试，服务端不会重复写入用户消息或重复执行工具，而是返回
+`409 duplicate_request`；此时直接刷新历史即可。`GET .../pending` 让刷新、切会话
+或换设备后仍能找回确认卡片。
+
+历史消息包含 `user`、`assistant`、`tool` 三种角色；
 展示型客户端应忽略 `tool` 消息与内容为空的 `assistant` 消息（它们承载工具调用）。
 
 ### SSE 事件
@@ -146,8 +176,9 @@ curl -s -X POST https://todo.example.com/api/v1/tasks/T001/complete \
 
 ### 确认流程
 
-1. `delete_task`，以及存在未完成子任务时的 `complete_task`，服务端**不执行**，
-   而是发送 `confirm`，随后以 `done {"stop_reason":"awaiting_confirmation"}` 结束。
+1. `delete_task`、`cancel_task`，以及存在未完成子任务时的 `complete_task`，
+   服务端**不执行**，而是发送 `confirm`，随后以
+   `done {"stop_reason":"awaiting_confirmation"}` 结束。
 2. 用户确认/拒绝 → `POST /chat/confirm {"action_id":"...","approve":true}`。
 3. 该请求返回**新的 SSE 流**：执行（或记录“用户已取消”）、推送 `task`/`tool`，
    继续 Agent 循环并输出后续文本。
@@ -214,6 +245,9 @@ curl -s -X POST https://todo.example.com/api/v1/chat/sessions/1/cancel \
   新 Token 只在这一次响应中出现。`TODO_TOKEN` 管理时返回
   `409 token_managed_by_env`。
 - 用量来自实际对话调用（M3 起写入 `llm_usage`）；探测与测试不写入用量。
+- `api_key` 留空表示沿用已保存的 Key，但**仅限 Endpoint 的 origin（协议/主机/端口）
+  未变化**。更换 origin 时必须显式提供新 Key；`save`、`probe`、`test` 均执行该
+  规则，避免把已保存的 Key 发往新的地址。
 
 ```bash
 # 当前配置
@@ -244,16 +278,20 @@ curl -s -X POST https://todo.example.com/api/v1/settings/llm/test \
 | 400 | `invalid_request` | 参数错误 |
 | 401 | `unauthorized` | Token 缺失或错误 |
 | 404 | `not_found` | 资源不存在 |
-| 409 | `conflict` | 状态冲突（如完成已取消任务） |
+| 409 | `conflict` | 状态冲突（如完成已取消任务、重开未结束任务） |
+| 409 | `stale_update` | `expected_updated_at` 与当前版本不一致，需重新加载 |
+| 409 | `duplicate_request` | `request_id` 已使用过，原请求已生效 |
 | 409 | `open_subtasks` | 有未完成子任务，需 `force` |
 | 409 | `subtask_limit` | 子任务达到 50 条上限 |
 | 409 | `token_managed_by_env` | Token 由 `TODO_TOKEN` 管理，不能网页轮换 |
 | 409 | `chat_busy` | 同一会话已有生成在运行 |
 | 409 | `awaiting_confirmation` | 有待确认操作；响应体含 `action` |
 | 409 | `action_used` / `action_expired` | 待确认操作已处理或已过期 |
-| 429 | `rate_limited` | 触发限速；看 `Retry-After` |
+| 413 | `payload_too_large` | 请求体超过 1 MiB |
+| 429 | `rate_limited` | 聊天请求触发限速；看 `Retry-After` |
 | 500 | `llm_key_unavailable` | 主密钥不匹配，需清除配置或重填 Key |
 | 502 | `llm_upstream_error` | LLM 探测、测试或对话上游错误 |
+| 504 | `llm_upstream_error` | 上游超时 |
 | 503 | `llm_not_configured` | 尚未配置 AI |
 | 503 | `llm_rate_limited` | 上游限流 |
 | 500 | `internal` | 内部错误 |

@@ -18,6 +18,7 @@ const TOOL_LABELS: Record<string, string> = {
   cancel_task: "取消任务",
   delete_task: "删除任务",
   restore_task: "恢复任务",
+  reopen_task: "重新打开任务",
   add_subtask: "添加子任务",
   update_subtask: "修改子任务",
   set_subtask_done: "勾选子任务",
@@ -130,6 +131,7 @@ export default function ChatPage({
   const pendingRef = useRef<PendingAction | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
 
   const sessionsQuery = useQuery({
     queryKey: ["chat-sessions"],
@@ -152,29 +154,90 @@ export default function ChatPage({
     retry: false,
   });
 
+  // The server is the source of truth for a pending confirmation. Local
+  // sessionStorage makes the card appear instantly; this query recovers it on
+  // a different tab, device or after storage was cleared.
+  const pendingQuery = useQuery({
+    queryKey: ["chat-pending", activeSessionID],
+    queryFn: () => client.getPendingAction(activeSessionID!),
+    enabled: activeSessionID !== null,
+    retry: false,
+  });
+
   useEffect(() => {
     return () => abortRef.current?.abort();
   }, []);
 
+  // Keep the updater pure; StrictMode may invoke it twice. The ref is synced
+  // from the committed state instead of inside the updater.
   const patchRun = useCallback((patch: Partial<RunState> | ((prev: RunState) => RunState)) => {
     setRun((prev) => {
       if (!prev) return prev;
-      const next = typeof patch === "function" ? patch(prev) : { ...prev, ...patch };
-      runRef.current = next;
-      return next;
+      return typeof patch === "function" ? patch(prev) : { ...prev, ...patch };
     });
   }, []);
+
+  useEffect(() => {
+    runRef.current = run;
+  }, [run]);
 
   const setPendingAction = useCallback((value: PendingAction | null) => {
     pendingRef.current = value;
     setPending(value);
   }, []);
 
+  const pendingStorageKey = useCallback(
+    (id: number) => `todo.pending.${id}`,
+    [],
+  );
+
+  // A pending confirmation is server-side state; keep a per-session copy so a
+  // refresh or a session switch does not make the confirm card disappear.
+  useEffect(() => {
+    if (activeSessionID === null) return;
+    try {
+      const raw = sessionStorage.getItem(pendingStorageKey(activeSessionID));
+      if (!raw) return;
+      const stored = pendingFrom(JSON.parse(raw));
+      if (!stored) return;
+      // Defer the state update so the effect stays a pure synchronization
+      // step instead of triggering a synchronous cascading render.
+      const timer = window.setTimeout(() => setPendingAction(stored), 0);
+      return () => window.clearTimeout(timer);
+    } catch {
+      // Ignore malformed/blocked storage; the server remains authoritative.
+    }
+  }, [activeSessionID, pendingStorageKey, setPendingAction]);
+
+  useEffect(() => {
+    if (activeSessionID === null) return;
+    const key = pendingStorageKey(activeSessionID);
+    try {
+      if (pending) {
+        sessionStorage.setItem(key, JSON.stringify(pending));
+      } else {
+        sessionStorage.removeItem(key);
+      }
+    } catch {
+      // Storage may be unavailable; in-memory state still works.
+    }
+  }, [activeSessionID, pending, pendingStorageKey]);
+
+  useEffect(() => {
+    const action = pendingQuery.data?.action;
+    if (!action || pendingRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (!pendingRef.current) setPendingAction(action);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [pendingQuery.data, setPendingAction]);
+
   const settle = useCallback(
     async (id: number) => {
       await queryClient.refetchQueries({ queryKey: ["chat-messages", id] });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: ["chat-pending", id] });
       runRef.current = null;
       setRun(null);
       pendingRef.current = null;
@@ -292,8 +355,18 @@ export default function ChatPage({
     setRun(initial);
     const controller = new AbortController();
     abortRef.current = controller;
+    const requestID =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     try {
-      await client.sendChatMessage(activeSessionID, content, handleEvent, controller.signal);
+      await client.sendChatMessage(
+        activeSessionID,
+        content,
+        handleEvent,
+        controller.signal,
+        requestID,
+      );
       if (!pendingRef.current) {
         await settle(activeSessionID);
       } else {
@@ -301,7 +374,11 @@ export default function ChatPage({
       }
     } catch (err) {
       if (controller.signal.aborted) return;
-      if (err instanceof APIError && err.code === "awaiting_confirmation" && err.action) {
+      if (err instanceof APIError && err.code === "duplicate_request") {
+        // A retry of a request that already reached the server: the original
+        // turn is authoritative, so just refresh instead of showing an error.
+        await settle(activeSessionID);
+      } else if (err instanceof APIError && err.code === "awaiting_confirmation" && err.action) {
         setPendingAction(err.action);
         runRef.current = null;
         setRun(null);
@@ -358,8 +435,13 @@ export default function ChatPage({
 
   async function stop() {
     if (!activeSessionID) return;
+    const id = activeSessionID;
     try {
-      await client.cancelChat(activeSessionID);
+      await client.cancelChat(id);
+      // The server has stopped the turn; abort the local reader as well so a
+      // stalled connection cannot leave the UI stuck in "streaming".
+      abortRef.current?.abort();
+      await settle(id);
     } catch (err) {
       setPageError(errorMessage(err));
     }
@@ -389,8 +471,16 @@ export default function ChatPage({
   useEffect(() => {
     const node = scrollRef.current;
     if (!node) return;
-    node.scrollTop = node.scrollHeight;
+    // Follow new output unless the user is reading older messages.
+    if (stickToBottomRef.current) node.scrollTop = node.scrollHeight;
   }, [display, run?.assistant, run?.tools, pending, messagesQuery.dataUpdatedAt]);
+
+  function onMessagesScroll() {
+    const node = scrollRef.current;
+    if (!node) return;
+    stickToBottomRef.current =
+      node.scrollHeight - node.scrollTop - node.clientHeight < 120;
+  }
 
   const llmReady = setupQuery.data?.llm_configured !== false;
   const inputDisabled = !activeSessionID || busy || !llmReady;
@@ -448,7 +538,11 @@ export default function ChatPage({
         <ErrorBanner message={pageError || errorMessage(sessionsQuery.error ?? messagesQuery.error)} />
 
         <section className="overflow-hidden rounded-xl border border-border bg-surface">
-          <div ref={scrollRef} className="max-h-[56vh] min-h-80 overflow-y-auto px-4 py-5">
+          <div
+            ref={scrollRef}
+            className="max-h-[56vh] min-h-80 overflow-y-auto px-4 py-5"
+            onScroll={onMessagesScroll}
+          >
             {sessions.length === 0 ? (
               <div className="flex min-h-64 flex-col items-center justify-center gap-3 text-center">
                 <p className="text-sm text-muted">还没有对话。新建一个，试着说“帮我建一个任务”。</p>
@@ -541,6 +635,7 @@ export default function ChatPage({
           <div className="border-t border-border bg-surface p-3">
             <textarea
               className="min-h-20 w-full resize-y rounded-lg border border-border bg-surface px-3 py-2 text-sm outline-none placeholder:text-muted focus:border-accent disabled:opacity-60"
+              aria-label="聊天消息"
               rows={3}
               maxLength={8000}
               value={input}
@@ -632,7 +727,13 @@ function ConfirmCard({
   onApprove: () => void;
   onReject: () => void;
 }) {
-  const dangerous = action.tool === "delete_task";
+  const dangerous = action.tool === "delete_task" || action.tool === "cancel_task";
+  const approveLabel =
+    action.tool === "delete_task"
+      ? "确认删除"
+      : action.tool === "cancel_task"
+        ? "确认取消"
+        : "确认完成";
   return (
     <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3">
       <p className="text-sm font-medium text-amber-900 dark:text-amber-100">需要确认</p>
@@ -654,7 +755,7 @@ function ConfirmCard({
           isDisabled={busy}
           onPress={onApprove}
         >
-          {busy ? "处理中…" : dangerous ? "确认删除" : "确认完成"}
+          {busy ? "处理中…" : approveLabel}
         </Button>
         <Button size="sm" variant="secondary" isDisabled={busy} onPress={onReject}>
           取消

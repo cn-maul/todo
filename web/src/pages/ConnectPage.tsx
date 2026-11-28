@@ -11,7 +11,7 @@ export default function ConnectPage({ onConnected }: { onConnected: (token: stri
 
   useEffect(() => {
     const controller = new AbortController();
-    fetchHealth()
+    fetchHealth(controller.signal)
       .then((data) => {
         if (!controller.signal.aborted) setHealth(data);
       })
@@ -44,7 +44,8 @@ export default function ConnectPage({ onConnected }: { onConnected: (token: stri
           <p className="text-sm text-muted">自托管 · Go + React + rosetta</p>
           <h1 className="text-3xl font-semibold tracking-tight">Todo 云服务</h1>
           <p className="text-sm text-muted">
-            输入首次启动时打印的 API Token。网页与安卓客户端共用同一套版本化 API。
+            输入服务端的 API Token（保存在 data/token，可在服务器运行 ./todo token
+            查看）。网页与安卓客户端共用同一套版本化 API。
           </p>
         </header>
 

@@ -1,0 +1,21 @@
+# Secret scanning baseline. Extends the default rules and only allowlists
+# obvious test fixtures, never real credential formats.
+title = "todo"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Fake tokens used by tests and examples"
+paths = [
+  '''web/playwright\.config\.ts''',
+  '''web/e2e/.*''',
+  '''internal/.*_test\.go''',
+  '''\.env\.example''',
+]
+regexes = [
+  '''e2e-test-token-[a-z0-9]+''',
+  '''test-token-[a-z0-9]+''',
+  '''sk-http-secret-[0-9]+''',
+  '''0123456789abcdef0123456789abcdef''',
+]

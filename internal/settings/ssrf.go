@@ -107,9 +107,14 @@ func ValidateEndpoint(ctx context.Context, raw string, allowHTTP bool) (string, 
 	}
 
 	u.Scheme = scheme
-	if port != "" {
+	switch {
+	case port != "":
 		u.Host = net.JoinHostPort(host, port)
-	} else {
+	case strings.Contains(host, ":"):
+		// An IPv6 literal without a port still needs brackets, otherwise
+		// u.String() produces an unparseable URL such as https://::1/v1.
+		u.Host = "[" + host + "]"
+	default:
 		u.Host = host
 	}
 	u.Path = strings.TrimRight(u.Path, "/")

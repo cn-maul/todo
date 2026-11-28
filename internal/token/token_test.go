@@ -59,3 +59,28 @@ func TestEnsureRejectsShortToken(t *testing.T) {
 		t.Fatal("expected an error for a short token")
 	}
 }
+
+func TestEnsureTightensExistingPermissions(t *testing.T) {
+	dir := t.TempDir()
+	tok, _, err := Ensure(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(Path(dir), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := Ensure(dir, "")
+	if err != nil {
+		t.Fatalf("Ensure after widening permissions: %v", err)
+	}
+	if got != tok {
+		t.Fatal("token changed while tightening permissions")
+	}
+	info, err := os.Stat(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("permissions = %o, want 600", perm)
+	}
+}

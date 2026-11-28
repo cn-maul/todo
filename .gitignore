@@ -20,4 +20,6 @@ web/dist/*
 
 # test artifacts
 test-results/
+web/playwright-report/
+web/screenshots/
 /*.png

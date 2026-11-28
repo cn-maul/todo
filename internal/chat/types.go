@@ -117,6 +117,10 @@ var ErrActionUsed = errors.New("pending action was already used")
 // ErrActionExpired means the confirmation window elapsed.
 var ErrActionExpired = errors.New("pending action expired")
 
+// ErrDuplicateRequest means the client reused a request_id for the same
+// session; the first submission is authoritative and must not be repeated.
+var ErrDuplicateRequest = errors.New("duplicate chat request")
+
 // ErrAwaitingConfirmation blocks a new user message until the prior action is
 // confirmed or rejected.
 type ErrAwaitingConfirmation struct {
@@ -173,6 +177,8 @@ func taskActionFor(name string) string {
 		return "deleted"
 	case "restore_task":
 		return "restored"
+	case "reopen_task":
+		return "reopened"
 	case "add_subtask", "update_subtask", "set_subtask_done", "delete_subtask":
 		return "updated"
 	default:

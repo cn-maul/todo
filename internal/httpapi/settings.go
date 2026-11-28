@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cn-maul/todo/internal/settings"
@@ -77,9 +79,11 @@ func (s *Server) probeLLM(w http.ResponseWriter, r *http.Request) {
 		Force:    body.Force,
 	})
 	if err != nil {
+		s.recordLLMAudit(r, "llm_probe_failed", body.Endpoint, body.Model)
 		s.settingsError(w, r, err)
 		return
 	}
+	s.recordLLMAudit(r, "llm_probe", body.Endpoint, body.Model)
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -102,9 +106,15 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		Model:    body.Model,
 	})
 	if err != nil {
+		s.recordLLMAudit(r, "llm_test_failed", body.Endpoint, body.Model)
 		s.settingsError(w, r, err)
 		return
 	}
+	action := "llm_test"
+	if !result.OK {
+		action = "llm_test_failed"
+	}
+	s.recordLLMAudit(r, action, body.Endpoint, body.Model)
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -192,6 +202,45 @@ func (s *Server) settingsError(w http.ResponseWriter, r *http.Request, err error
 		)
 		writeError(w, http.StatusInternalServerError, "internal", "internal server error")
 	}
+}
+
+// recordLLMAudit logs probe/test activity. The detail never contains the API
+// key and strips URL userinfo/query in case a malformed endpoint was supplied.
+func (s *Server) recordLLMAudit(r *http.Request, action, endpoint, model string) {
+	parts := make([]string, 0, 2)
+	if safe := safeAuditEndpoint(endpoint); safe != "" {
+		parts = append(parts, safe)
+	}
+	if model != "" {
+		parts = append(parts, model)
+	}
+	detail := action
+	if len(parts) > 0 {
+		detail += "：" + strings.Join(parts, " / ")
+	}
+	if err := s.llm.RecordAudit(r.Context(), action, detail); err != nil {
+		s.log.Warn("LLM audit write failed",
+			"request_id", requestIDFrom(r.Context()), "action", action, "error", err)
+	}
+}
+
+func safeAuditEndpoint(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	out := []rune(u.String())
+	if len(out) > 300 {
+		out = out[:300]
+	}
+	return string(out)
 }
 
 func settingsErrorMessage(err error) string {

@@ -1,4 +1,4 @@
-const TOKEN_KEY = "todo.token";
+export const TOKEN_KEY = "todo.token";
 
 export function loadToken(): string {
   return localStorage.getItem(TOKEN_KEY) ?? "";

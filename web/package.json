@@ -8,7 +8,9 @@
     "build": "tsc --noEmit && vite build",
     "postbuild": "node -e \"require('fs').writeFileSync('dist/.gitkeep','')\"",
     "preview": "vite preview",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test": "playwright test",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@heroui/react": "^3.2.8",

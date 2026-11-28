@@ -21,6 +21,11 @@ const testToken = "test-token-0123456789abcdef0123456789"
 
 func newHandler(t *testing.T) http.Handler {
 	t.Helper()
+	return newHandlerWithConfig(t, config.Config{MaxIterations: 8, DataDir: t.TempDir()})
+}
+
+func newHandlerWithConfig(t *testing.T, cfg config.Config) http.Handler {
+	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -29,7 +34,6 @@ func newHandler(t *testing.T) http.Handler {
 	if err := store.Migrate(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	cfg := config.Config{MaxIterations: 8, DataDir: t.TempDir()}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	keyring, err := secret.New([]byte("0123456789abcdef0123456789abcdef"))
 	if err != nil {
@@ -265,9 +269,55 @@ func TestChatSessionHTTP(t *testing.T) {
 		t.Fatalf("code = %v", errBody["code"])
 	}
 
+	rec = request(t, h, http.MethodGet,
+		"/api/v1/chat/sessions/"+strconv.Itoa(int(id))+"/pending", testToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pending status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if action := decode(t, rec)["action"]; action != nil {
+		t.Fatalf("unexpected pending action: %v", action)
+	}
+	rec = request(t, h, http.MethodGet, "/api/v1/chat/sessions/999/pending", testToken)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing session pending status = %d", rec.Code)
+	}
+
 	rec = request(t, h, http.MethodPost,
 		"/api/v1/chat/sessions/"+strconv.Itoa(int(id))+"/cancel", testToken)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("cancel status = %d", rec.Code)
+	}
+}
+
+func TestChatRateLimit(t *testing.T) {
+	h := newHandlerWithConfig(t, config.Config{
+		MaxIterations: 8,
+		DataDir:       t.TempDir(),
+		RateLimitChat: "2/min",
+	})
+	rec := request(t, h, http.MethodPost, "/api/v1/chat/sessions", testToken)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create session status = %d", rec.Code)
+	}
+	id, _ := decode(t, rec)["id"].(float64)
+	path := "/api/v1/chat/sessions/" + strconv.Itoa(int(id)) + "/messages"
+
+	// Both requests reach the handler (which reports the missing LLM config).
+	for i := 0; i < 2; i++ {
+		rec = requestJSON(t, h, http.MethodPost, path, testToken, map[string]any{"content": "hi"})
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("request %d status = %d, body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	rec = requestJSON(t, h, http.MethodPost, path, testToken, map[string]any{"content": "hi"})
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("rate limited status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("missing Retry-After header")
+	}
+	errBody, _ := decode(t, rec)["error"].(map[string]any)
+	if errBody["code"] != "rate_limited" {
+		t.Fatalf("rate limit code = %v", errBody["code"])
 	}
 }

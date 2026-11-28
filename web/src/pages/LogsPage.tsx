@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button, Input } from "@heroui/react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery } from "@tanstack/react-query";
 import type { APIClient, AuditLog } from "../lib/api";
 import { errorMessage, formatDateTime } from "../lib/api";
 import ErrorBanner from "../components/ErrorBanner";
@@ -13,34 +13,38 @@ export default function LogsPage({
   client: APIClient;
   onLogout: () => void;
 }) {
+  const [taskInput, setTaskInput] = useState("");
   const [taskFilter, setTaskFilter] = useState("");
   const [limit, setLimit] = useState(50);
-  const [before, setBefore] = useState<number | null>(null);
 
-  const logsQuery = useQuery({
-    queryKey: ["logs", taskFilter, limit, before],
-    queryFn: () =>
+  useEffect(() => {
+    const timer = window.setTimeout(() => setTaskFilter(taskInput.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [taskInput]);
+
+  const logsQuery = useInfiniteQuery({
+    queryKey: ["logs", taskFilter, limit],
+    queryFn: ({ pageParam }) =>
       client.listLogs({
         task: taskFilter || undefined,
         limit,
-        before: before ?? undefined,
+        before: pageParam,
       }),
-    placeholderData: (prev) => prev,
+    initialPageParam: undefined as number | undefined,
+    getNextPageParam: (lastPage) => {
+      if (!lastPage.has_more || lastPage.items.length === 0) return undefined;
+      return lastPage.items[lastPage.items.length - 1].id;
+    },
   });
 
-  const logs = logsQuery.data?.items ?? [];
-  const total = logsQuery.data?.count ?? 0;
-
-  function loadMore() {
-    if (logs.length > 0) {
-      const lastId = logs[logs.length - 1].id;
-      setBefore(lastId);
-    }
-  }
+  const logs = useMemo(
+    () => logsQuery.data?.pages.flatMap((page) => page.items) ?? [],
+    [logsQuery.data],
+  );
 
   function clearFilters() {
+    setTaskInput("");
     setTaskFilter("");
-    setBefore(null);
     setLimit(50);
   }
 
@@ -51,7 +55,7 @@ export default function LogsPage({
           <div>
             <h1 className="text-2xl font-semibold tracking-tight">审计日志</h1>
             <p className="mt-1 text-sm text-muted">
-              任务与子任务的全部变更记录，支持按任务筛选与无限滚动。
+              任务与子任务的全部变更记录，支持按任务编号筛选与分页加载。
             </p>
           </div>
           <Button
@@ -69,15 +73,12 @@ export default function LogsPage({
         <div className="rounded-xl border border-border bg-surface p-3">
           <div className="flex flex-wrap items-center gap-3">
             <label className="min-w-0 flex-1 flex flex-col gap-1.5">
-              <span className="text-sm font-medium">按任务筛选（编号/标题/ID）</span>
+              <span className="text-sm font-medium">按任务筛选（编号/ID）</span>
               <Input
                 className="w-full"
-                placeholder="例如：T001 或 标题关键词"
-                value={taskFilter}
-                onChange={(e) => {
-                  setTaskFilter(e.target.value);
-                  setBefore(null);
-                }}
+                placeholder="例如：T001 或 12"
+                value={taskInput}
+                onChange={(e) => setTaskInput(e.target.value)}
               />
             </label>
             <label className="flex items-center gap-1.5">
@@ -85,10 +86,7 @@ export default function LogsPage({
               <select
                 className="w-36 rounded-lg border border-border bg-surface px-2 py-1.5 text-sm outline-none focus:border-accent"
                 value={String(limit)}
-                onChange={(e) => {
-                  setLimit(Number(e.target.value));
-                  setBefore(null);
-                }}
+                onChange={(e) => setLimit(Number(e.target.value))}
               >
                 <option value="20">20</option>
                 <option value="50">50</option>
@@ -96,7 +94,7 @@ export default function LogsPage({
                 <option value="200">200</option>
               </select>
             </label>
-            {taskFilter || before ? (
+            {taskInput || taskFilter || limit !== 50 ? (
               <Button variant="ghost" size="sm" onPress={clearFilters}>
                 清除筛选
               </Button>
@@ -120,22 +118,24 @@ export default function LogsPage({
               ))}
             </ul>
 
-            {(logs.length < total && logs.length > 0) ? (
+            {logsQuery.hasNextPage ? (
               <div className="flex justify-center pt-3">
                 <Button
                   variant="secondary"
                   size="sm"
-                  isDisabled={logsQuery.isFetching}
-                  onPress={loadMore}
+                  isDisabled={logsQuery.isFetchingNextPage}
+                  onPress={() => void logsQuery.fetchNextPage()}
                 >
-                  {logsQuery.isFetching ? "加载中…" : `加载更多（已显示 ${logs.length} / ${total}）`}
+                  {logsQuery.isFetchingNextPage
+                    ? "加载中…"
+                    : `加载更多（已显示 ${logs.length} 条）`}
                 </Button>
               </div>
-            ) : logs.length > 0 ? (
+            ) : (
               <p className="text-center text-xs text-muted py-3">
                 已显示全部 {logs.length} 条记录
               </p>
-            ) : null}
+            )}
           </>
         )}
       </div>
@@ -150,8 +150,8 @@ function LogItem({ log }: { log: AuditLog }) {
     log.actor === "ai"
       ? "text-accent"
       : log.actor === "system"
-      ? "text-sky-600 dark:text-sky-400"
-      : "";
+        ? "text-sky-600 dark:text-sky-400"
+        : "";
 
   return (
     <li className="rounded-lg border border-border bg-surface p-3">

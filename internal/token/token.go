@@ -45,6 +45,9 @@ func Ensure(dataDir, provided string) (string, bool, error) {
 		if err := validate(tok); err != nil {
 			return "", false, fmt.Errorf("token file %s: %w", path, err)
 		}
+		if err := ensurePrivate(path); err != nil {
+			return "", false, err
+		}
 		return tok, false, nil
 	case errors.Is(err, os.ErrNotExist):
 		// fall through to generation
@@ -107,6 +110,23 @@ func Rotate(dataDir, provided string) (string, error) {
 		return "", fmt.Errorf("replace token file: %w", err)
 	}
 	return tok, nil
+}
+
+// ensurePrivate tightens a token file that was created or edited with group or
+// world permissions. Failing to do so aborts startup rather than leaving the
+// credential readable by other users.
+func ensurePrivate(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat token file: %w", err)
+	}
+	if info.Mode().Perm()&0o077 == 0 {
+		return nil
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("tighten token file permissions: %w", err)
+	}
+	return nil
 }
 
 func validate(tok string) error {

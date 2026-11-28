@@ -210,6 +210,16 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            `stale_update` when `expected_updated_at` no longer matches the
+            stored `updated_at`; reload the task and retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
     delete:
       operationId: deleteTask
       tags: [tasks]
@@ -350,6 +360,53 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /tasks/{ref}/reopen:
+    parameters:
+      - $ref: '#/components/parameters/Ref'
+    post:
+      operationId: reopenTask
+      tags: [tasks]
+      summary: Reopen a done or cancelled task
+      description: |
+        Moves a `done` or `cancelled` task back to `todo`, clearing
+        `completed_at` and `cancel_reason`. Subtask checkboxes are preserved.
+        Returns `409 conflict` for tasks that are not finished or are deleted.
+      x-milestone: M1
+      responses:
+        '200':
+          description: Reopened task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /tasks/{ref}/purge:
+    parameters:
+      - $ref: '#/components/parameters/Ref'
+    delete:
+      operationId: purgeTask
+      tags: [tasks]
+      summary: Permanently delete a soft-deleted task
+      description: |
+        Only tasks with `deleted_at` set can be purged. The task and its
+        subtasks are removed permanently; audit history is retained but no
+        longer linked to the task. Returns `409 conflict` for a live task.
+      responses:
+        '204':
+          description: Purged
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
   /tasks/{ref}/subtasks:
     parameters:
       - $ref: '#/components/parameters/Ref'
@@ -459,7 +516,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [items, count]
+                required: [items, count, has_more]
                 properties:
                   items:
                     type: array
@@ -467,6 +524,10 @@ paths:
                       $ref: '#/components/schemas/AuditLog'
                   count:
                     type: integer
+                    description: Number of entries in this page (not the total).
+                  has_more:
+                    type: boolean
+                    description: True when older entries can be fetched with before.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -570,14 +631,20 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           description: |
-            `chat_busy` when this session is already generating, or
-            `awaiting_confirmation` when a prior action is still pending.
-            The latter includes an `action` object so the client can show the
-            confirmation card again.
+            `chat_busy` when this session is already generating,
+            `awaiting_confirmation` when a prior action is still pending, or
+            `duplicate_request` when the same `request_id` was already used in
+            this session (the original submission is authoritative).
+            `awaiting_confirmation` includes an `action` object so the client
+            can show the confirmation card again.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AwaitingConfirmation'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '502':
           description: LLM upstream error while connecting
           content:
@@ -590,6 +657,39 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
+  /chat/sessions/{id}/pending:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+    get:
+      operationId: getPendingAction
+      tags: [chat]
+      summary: Get the pending confirmation for a session
+      description: |
+        Server-side source of truth for a confirmation card. Expired actions are
+        resolved before the response, so `action` is null when nothing waits.
+      x-milestone: M3
+      responses:
+        '200':
+          description: Pending action or null
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [action]
+                properties:
+                  action:
+                    oneOf:
+                      - $ref: '#/components/schemas/PendingAction'
+                      - type: 'null'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
 
   /chat/confirm:
     post:
@@ -618,6 +718,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '502':
           description: LLM upstream error while connecting
           content:
@@ -855,6 +959,29 @@ components:
             $ref: '#/components/schemas/Error'
     NotFound:
       description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: Operation is not allowed in the current state
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    PayloadTooLarge:
+      description: Request body exceeds the 1 MiB limit (`payload_too_large`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    TooManyRequests:
+      description: Chat rate limit exceeded (`rate_limited`)
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying.
+          schema:
+            type: integer
       content:
         application/json:
           schema:
@@ -1130,6 +1257,12 @@ components:
           description: Use the complete/cancel endpoints for other states.
         sort_order:
           type: integer
+        expected_updated_at:
+          type: string
+          format: date-time
+          description: |
+            Optimistic concurrency token. When set, the update is rejected with
+            `409 stale_update` unless it equals the stored `updated_at`.
 
     CompleteRequest:
       type: object
@@ -1264,6 +1397,13 @@ components:
           type: string
           minLength: 1
           maxLength: 8000
+        request_id:
+          type: string
+          maxLength: 128
+          description: |
+            Client-generated idempotency key. Reusing it for the same session
+            returns `409 duplicate_request` instead of writing the message or
+            running tools twice.
 
     ConfirmRequest:
       type: object

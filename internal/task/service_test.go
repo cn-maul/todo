@@ -394,6 +394,15 @@ func TestListFiltersAndLogs(t *testing.T) {
 	if err != nil || len(nextPage) != 1 || nextPage[0].ID >= page[0].ID {
 		t.Fatalf("before pagination failed: %v %+v", err, nextPage)
 	}
+
+	first, err := svc.LogsPage(ctx, LogFilter{TaskRef: a.Ref, Limit: 1})
+	if err != nil || !first.HasMore || len(first.Items) != 1 {
+		t.Fatalf("first page has_more failed: %+v err=%v", first, err)
+	}
+	last, err := svc.LogsPage(ctx, LogFilter{TaskRef: a.Ref, Limit: 100})
+	if err != nil || last.HasMore || len(last.Items) < 2 {
+		t.Fatalf("last page has_more failed: %+v err=%v", last, err)
+	}
 }
 
 func TestRefResolution(t *testing.T) {
@@ -420,3 +429,52 @@ func TestRefResolution(t *testing.T) {
 
 func strptr(s string) *string { return &s }
 func boolPtr(b bool) *bool    { return &b }
+
+func TestPurgeRequiresSoftDeleteAndRemovesTaskData(t *testing.T) {
+	svc, db := newTestService(t)
+	ctx := context.Background()
+
+	item, err := svc.Create(ctx, CreateInput{Title: "待彻底删除"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddSubtask(ctx, item.Ref, SubtaskInput{Title: "子任务"}, "user"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Purging a live task is refused: the user must soft-delete it first.
+	if err := svc.Purge(ctx, item.Ref, "user"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("purge live task error = %v, want ErrConflict", err)
+	}
+	if err := svc.Delete(ctx, item.Ref, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Purge(ctx, item.Ref, "user"); err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+
+	if _, err := svc.Get(ctx, item.Ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("purged task still readable: %v", err)
+	}
+	all, err := svc.List(ctx, ListFilter{IncludeDeleted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 0 {
+		t.Fatalf("purged task still listed: %+v", all)
+	}
+
+	var subtasks, purged, detached int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM subtasks WHERE task_id = ?`, item.ID).Scan(&subtasks); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE action = 'purged' AND task_id IS NULL`).Scan(&purged); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE task_id IS NULL`).Scan(&detached); err != nil {
+		t.Fatal(err)
+	}
+	if subtasks != 0 || purged != 1 || detached < 2 {
+		t.Fatalf("subtasks=%d purged=%d detached=%d", subtasks, purged, detached)
+	}
+}

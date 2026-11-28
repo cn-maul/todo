@@ -52,6 +52,7 @@ export interface AuditLog {
 export interface AuditLogList {
   items: AuditLog[];
   count: number;
+  has_more: boolean;
 }
 
 export interface Health {
@@ -185,6 +186,8 @@ export interface TaskPatchInput {
   next_step?: string;
   status?: "active" | "todo";
   sort_order?: number;
+  /** Optimistic concurrency: reject the write if the task changed since this version. */
+  expected_updated_at?: string;
 }
 
 export interface TaskListParams {
@@ -238,9 +241,9 @@ const BASE = "/api/v1";
 
 export class APIClient {
   private readonly token: string;
-  private readonly onUnauthorized?: () => void;
+  private readonly onUnauthorized?: (usedToken: string) => void;
 
-  constructor(token: string, onUnauthorized?: () => void) {
+  constructor(token: string, onUnauthorized?: (usedToken: string) => void) {
     this.token = token;
     this.onUnauthorized = onUnauthorized;
   }
@@ -253,7 +256,24 @@ export class APIClient {
       headers.set("Content-Type", "application/json");
     }
 
-    const res = await fetch(`${BASE}${path}`, { ...init, headers });
+    // Bound ordinary requests so a stalled connection cannot hang the UI.
+    // SSE streams manage their own lifetime and are not routed through here.
+    const timeout =
+      typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(60_000) : undefined;
+    const signal =
+      init.signal && timeout && typeof AbortSignal.any === "function"
+        ? AbortSignal.any([init.signal, timeout])
+        : (init.signal ?? timeout);
+
+    let res: Response;
+    try {
+      res = await fetch(`${BASE}${path}`, { ...init, headers, cache: "no-store", signal });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "TimeoutError") {
+        throw new APIError(0, "timeout", "请求超时，请检查网络后重试");
+      }
+      throw err;
+    }
     if (res.status === 204) {
       return undefined as T;
     }
@@ -271,7 +291,7 @@ export class APIClient {
     if (!res.ok) {
       const err = body as ErrorBody | null;
       if (res.status === 401) {
-        this.onUnauthorized?.();
+        this.onUnauthorized?.(this.token);
       }
       throw new APIError(
         res.status,
@@ -349,8 +369,20 @@ export class APIClient {
     return this.request<void>(`/tasks/${encodeURIComponent(ref)}`, { method: "DELETE" });
   }
 
+  purgeTask(ref: string): Promise<void> {
+    return this.request<void>(`/tasks/${encodeURIComponent(ref)}/purge`, {
+      method: "DELETE",
+    });
+  }
+
   restoreTask(ref: string): Promise<Task> {
     return this.request<Task>(`/tasks/${encodeURIComponent(ref)}/restore`, {
+      method: "POST",
+    });
+  }
+
+  reopenTask(ref: string): Promise<Task> {
+    return this.request<Task>(`/tasks/${encodeURIComponent(ref)}/reopen`, {
       method: "POST",
     });
   }
@@ -438,13 +470,27 @@ export class APIClient {
     return this.request<{ items: ChatMessage[] }>(`/chat/sessions/${sessionID}/messages`);
   }
 
+  getPendingAction(
+    sessionID: number,
+  ): Promise<{ action: PendingAction | null }> {
+    return this.request<{ action: PendingAction | null }>(
+      `/chat/sessions/${sessionID}/pending`,
+    );
+  }
+
   sendChatMessage(
     sessionID: number,
     content: string,
     onEvent: ChatStreamHandler,
     signal?: AbortSignal,
+    requestID?: string,
   ): Promise<void> {
-    return this.streamSSE(`/chat/sessions/${sessionID}/messages`, { content }, onEvent, signal);
+    return this.streamSSE(
+      `/chat/sessions/${sessionID}/messages`,
+      { content, request_id: requestID ?? "" },
+      onEvent,
+      signal,
+    );
   }
 
   confirmChatAction(
@@ -480,7 +526,7 @@ export class APIClient {
     });
 
     if (!res.ok) {
-      if (res.status === 401) this.onUnauthorized?.();
+      if (res.status === 401) this.onUnauthorized?.(this.token);
       const text = await res.text();
       let parsed: ErrorBody | null;
       try {
@@ -550,8 +596,12 @@ function dispatchSSE(chunk: string, onEvent: ChatStreamHandler) {
   onEvent(event, data);
 }
 
-export async function fetchHealth(): Promise<Health> {
-  const res = await fetch(`${BASE}/health`, { headers: { Accept: "application/json" } });
+export async function fetchHealth(signal?: AbortSignal): Promise<Health> {
+  const res = await fetch(`${BASE}/health`, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
   if (!res.ok) throw new APIError(res.status, "http_error", `HTTP ${res.status}`);
   return (await res.json()) as Health;
 }

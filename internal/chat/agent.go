@@ -33,7 +33,7 @@ const systemPrompt = `你是这个自托管 Todo 系统的任务管理助手。�
 6. 一次只给一个"下一步"，具体到可立即执行的动作。
 7. 改动前先确认指的是哪一条任务；有歧义先问，不要猜。
 8. 调用工具后，用一两句话总结改了什么（带编号），不要复述整个列表。
-9. 删除与"带子任务完成"会要求用户在界面上确认；不要声称成功，除非工具结果显示成功。
+9. 删除、取消任务与"带未完成子任务完成"会要求用户在界面上确认；不要声称成功，除非工具结果显示成功。
 10. 你可以简短回答与任务无关的简单问题，但不做长篇写作、代码生成或其他无关任务；
     适时把话题拉回任务。
 11. 用简体中文，简洁直接。`
@@ -104,7 +104,7 @@ func (t *Turn) Confirm(emit Emitter) error {
 	}); err != nil {
 		return err
 	}
-	exec, err := t.executeTool(t.ctx, t.action.Tool, args)
+	exec, err := t.executeTool(t.ctx, t.action.Tool, args, true)
 	if err != nil {
 		return t.toolFatal(emit, t.action.Tool, err)
 	}
@@ -156,6 +156,12 @@ func (t *Turn) loop(emit Emitter) error {
 					t.streamModel(), t.streamProtocol(), streamed.Usage); uerr != nil {
 					t.svc.log.Warn("save llm usage failed", "session_id", t.sessionID, "error", uerr)
 				}
+				if eerr := emit.Emit("usage", map[string]any{
+					"prompt_tokens":     streamed.Usage.InputTokens,
+					"completion_tokens": streamed.Usage.OutputTokens,
+				}); eerr != nil {
+					return eerr
+				}
 			}
 		}
 
@@ -203,7 +209,7 @@ func (t *Turn) loop(emit Emitter) error {
 				return err
 			}
 
-			if call.Name == "delete_task" {
+			if requiresConfirmation(call.Name) {
 				confirm, cerr := t.prepareConfirm(t.ctx, call.Name, json.RawMessage(call.Arguments))
 				if cerr != nil {
 					if ctxErr := t.ctx.Err(); ctxErr != nil {
@@ -228,7 +234,7 @@ func (t *Turn) loop(emit Emitter) error {
 				return t.awaitConfirmation(emit, call, confirm, assistantID, calls[i+1:])
 			}
 
-			exec, xerr := t.executeTool(t.ctx, call.Name, json.RawMessage(call.Arguments))
+			exec, xerr := t.executeTool(t.ctx, call.Name, json.RawMessage(call.Arguments), false)
 			if xerr != nil {
 				return t.toolFatal(emit, call.Name, xerr)
 			}
@@ -455,6 +461,11 @@ func (t *Turn) buildMessages(ctx context.Context) ([]rosetta.Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A cancelled turn or a failed persistence step can leave an assistant
+	// tool_call without a matching tool result. Providers reject that history,
+	// so add a synthetic result before the next request. This is idempotent and
+	// does not mutate stored messages.
+	history = healOrphanToolCalls(history)
 	names := make(map[string]string)
 	for _, m := range history {
 		for _, call := range m.ToolCalls {
@@ -496,6 +507,57 @@ func (t *Turn) buildMessages(ctx context.Context) ([]rosetta.Message, error) {
 		}
 	}
 	return out, nil
+}
+
+// healOrphanToolCalls inserts a synthetic result for every assistant tool_call
+// that has no persisted result. Without this, a cancellation between persisting
+// the assistant message and its tool results makes every later request invalid.
+func healOrphanToolCalls(history []Message) []Message {
+	resultIDs := make(map[string]struct{})
+	for _, m := range history {
+		if m.Role == "tool" && m.ToolCallID != "" {
+			resultIDs[m.ToolCallID] = struct{}{}
+		}
+	}
+
+	out := make([]Message, 0, len(history)+2)
+	for _, m := range history {
+		out = append(out, m)
+		if m.Role != "assistant" {
+			continue
+		}
+		for _, call := range messageToolCalls(m) {
+			if call.ID == "" {
+				continue
+			}
+			if _, ok := resultIDs[call.ID]; ok {
+				continue
+			}
+			out = append(out, Message{
+				Role:       "tool",
+				Content:    `{"ok":false,"error":"not_executed","message":"工具未执行（会话已中断）"}`,
+				ToolCallID: call.ID,
+				Status:     "done",
+			})
+			resultIDs[call.ID] = struct{}{}
+		}
+	}
+	return out
+}
+
+func messageToolCalls(m Message) []StoredToolCall {
+	if len(m.ToolCalls) > 0 {
+		return m.ToolCalls
+	}
+	out := make([]StoredToolCall, 0, len(m.Blocks))
+	for _, block := range m.Blocks {
+		if block.Type == "tool_call" && block.ToolCallID != "" {
+			out = append(out, StoredToolCall{
+				ID: block.ToolCallID, Name: block.ToolName, Arguments: block.Arguments,
+			})
+		}
+	}
+	return out
 }
 
 func toRosettaMessage(m Message, names map[string]string) (rosetta.Message, bool) {

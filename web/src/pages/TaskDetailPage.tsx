@@ -45,6 +45,11 @@ export default function TaskDetailPage({
   const patchTask = useMutation({
     mutationFn: (input: TaskPatchInput) => client.updateTask(ref, input),
     onSuccess: refresh,
+    onError: (err) => {
+      // Someone else changed the task between load and save. Reload so the
+      // editor (keyed by updated_at) shows the current version.
+      if (err instanceof APIError && err.code === "stale_update") refresh();
+    },
   });
   const completeTask = useMutation({
     mutationFn: (force: boolean) => client.completeTask(ref, force),
@@ -71,6 +76,10 @@ export default function TaskDetailPage({
   });
   const restoreTask = useMutation({
     mutationFn: () => client.restoreTask(ref),
+    onSuccess: refresh,
+  });
+  const reopenTask = useMutation({
+    mutationFn: () => client.reopenTask(ref),
     onSuccess: refresh,
   });
   const addSubtask = useMutation({
@@ -151,12 +160,17 @@ export default function TaskDetailPage({
       cancelTask.error,
       deleteTask.error,
       restoreTask.error,
+      reopenTask.error,
       addSubtask.error,
       toggleSubtask.error,
       deleteSubtask.error,
     ]
       .map(errorMessage)
       .find((message) => message !== "") ?? "";
+  const actionErrorText =
+    patchTask.error instanceof APIError && patchTask.error.code === "stale_update"
+      ? "任务已被其他客户端修改，已加载最新版本；请检查后再保存。"
+      : actionError;
 
   return (
     <PageShell onLogout={onLogout}>
@@ -175,7 +189,7 @@ export default function TaskDetailPage({
         </div>
       ) : (
         <div className="space-y-6">
-          <ErrorBanner message={actionError} />
+          <ErrorBanner message={actionErrorText} />
 
           <header className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -222,7 +236,7 @@ export default function TaskDetailPage({
 
           {!task.deleted_at && (task.status === "active" || task.status === "todo") ? (
             <TaskEditor
-              key={task.id}
+              key={`${task.id}:${task.updated_at}`}
               task={task}
               saving={patchTask.isPending}
               onSave={(input) => patchTask.mutate(input)}
@@ -242,6 +256,16 @@ export default function TaskDetailPage({
 
           {!task.deleted_at ? (
             <div className="flex flex-wrap items-center gap-2">
+              {task.status === "done" || task.status === "cancelled" ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={reopenTask.isPending}
+                  onPress={() => reopenTask.mutate()}
+                >
+                  {reopenTask.isPending ? "重新打开中…" : "重新打开"}
+                </Button>
+              ) : null}
               {task.status === "active" || task.status === "todo" ? (
                 <>
                   {task.status === "todo" ? (
@@ -482,7 +506,10 @@ function TaskEditor({
     if (!trimmedTitle) return;
     if (trimmedTitle !== task.title) input.title = trimmedTitle;
     if (trimmedNext !== task.next_step) input.next_step = trimmedNext;
-    if (Object.keys(input).length > 0) onSave(input);
+    if (Object.keys(input).length > 0) {
+      input.expected_updated_at = task.updated_at;
+      onSave(input);
+    }
   }
 
   return (

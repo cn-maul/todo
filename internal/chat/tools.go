@@ -1,12 +1,13 @@
 package chat
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
+	"io"
 	"strings"
 
 	"github.com/cn-maul/rosetta"
@@ -111,6 +112,12 @@ var chatTools = []rosetta.ToolDefinition{
 		"required":["ref"],
 		"additionalProperties":false
 	}`),
+	toolDef("reopen_task", "重新打开已完成或已取消的任务，使其回到待办状态。", `{
+		"type":"object",
+		"properties":{"ref":{"type":"string"}},
+		"required":["ref"],
+		"additionalProperties":false
+	}`),
 	toolDef("add_subtask", "给任务添加一个子任务（单层，最多 50 条）。", `{
 		"type":"object",
 		"properties":{"ref":{"type":"string"},"title":{"type":"string","maxLength":200}},
@@ -161,12 +168,23 @@ func toolDefinitionByName(name string) (rosetta.ToolDefinition, bool) {
 	return rosetta.ToolDefinition{}, false
 }
 
+// requiresConfirmation lists tools that never run without an explicit user
+// approval. complete_task is handled separately because it only needs
+// confirmation when open subtasks exist.
+func requiresConfirmation(name string) bool {
+	switch name {
+	case "delete_task", "cancel_task":
+		return true
+	}
+	return false
+}
+
 // prepareConfirm turns a dangerous call into a pending action instead of
-// executing it. complete_task is special: the task service tells us whether
-// open subtasks require confirmation.
+// executing it. The server re-derives the arguments from the database, so the
+// model cannot smuggle extra fields into the approved call.
 func (t *Turn) prepareConfirm(ctx context.Context, name string, args json.RawMessage) (*confirmRequest, error) {
 	switch name {
-	case "delete_task":
+	case "delete_task", "cancel_task":
 		var in struct {
 			Ref    string `json:"ref"`
 			Reason string `json:"reason"`
@@ -182,18 +200,23 @@ func (t *Turn) prepareConfirm(ctx context.Context, name string, args json.RawMes
 			return nil, err
 		}
 		payload, _ := json.Marshal(map[string]any{"ref": item.Ref, "reason": strings.TrimSpace(in.Reason)})
+		verb := "删除"
+		if name == "cancel_task" {
+			verb = "取消"
+		}
 		return &confirmRequest{
 			Tool:    name,
 			Args:    payload,
-			Summary: fmt.Sprintf("删除 %s「%s」？", item.Ref, item.Title),
+			Summary: fmt.Sprintf("%s %s「%s」？", verb, item.Ref, item.Title),
 		}, nil
 	}
 	return nil, nil
 }
 
-// executeTool runs one validated tool call. A confirmation request is
-// returned only for complete_task with open subtasks.
-func (t *Turn) executeTool(ctx context.Context, name string, args json.RawMessage) (execution, error) {
+// executeTool runs one validated tool call. confirmed is true only when the
+// server is executing a pending action the user explicitly approved; it is
+// never derived from model-provided arguments.
+func (t *Turn) executeTool(ctx context.Context, name string, args json.RawMessage, confirmed bool) (execution, error) {
 	switch name {
 	case "list_tasks":
 		var in struct {
@@ -299,20 +322,19 @@ func (t *Turn) executeTool(ctx context.Context, name string, args json.RawMessag
 
 	case "complete_task":
 		var in struct {
-			Ref   string `json:"ref"`
-			Force bool   `json:"force"`
+			Ref string `json:"ref"`
 		}
 		if err := decodeArgs(args, &in); err != nil {
 			return toolError(err), nil
 		}
-		item, err := t.svc.tasks.Complete(ctx, in.Ref, in.Force, "ai")
+		item, err := t.svc.tasks.Complete(ctx, in.Ref, confirmed, "ai")
 		var open *task.OpenSubtasksError
 		if errors.As(err, &open) {
 			current, gerr := t.svc.tasks.Get(ctx, in.Ref)
 			if gerr != nil {
 				return t.classify(gerr)
 			}
-			payload, _ := json.Marshal(map[string]any{"ref": current.Ref, "force": true})
+			payload, _ := json.Marshal(map[string]any{"ref": current.Ref})
 			return execution{
 				Confirm: &confirmRequest{
 					Tool:    "complete_task",
@@ -436,6 +458,25 @@ func (t *Turn) executeTool(ctx context.Context, name string, args json.RawMessag
 			Summary: "恢复 " + item.Ref,
 		}, nil
 
+	case "reopen_task":
+		var in struct {
+			Ref string `json:"ref"`
+		}
+		if err := decodeArgs(args, &in); err != nil {
+			return toolError(err), nil
+		}
+		item, err := t.svc.tasks.Reopen(ctx, in.Ref, "ai")
+		if err != nil {
+			return t.classify(err)
+		}
+		view := toTaskView(item)
+		return execution{
+			Result:  toolResult{OK: true, Action: "reopened", Task: view},
+			Task:    item,
+			Action:  "reopened",
+			Summary: "重新打开 " + item.Ref,
+		}, nil
+
 	case "add_subtask":
 		var in struct {
 			Ref   string `json:"ref"`
@@ -477,7 +518,7 @@ func (t *Turn) executeTool(ctx context.Context, name string, args json.RawMessag
 		if err != nil {
 			return t.classify(err)
 		}
-		item, err := t.svc.tasks.Get(ctx, strconv.FormatInt(st.TaskID, 10))
+		item, err := t.svc.tasks.GetByID(ctx, st.TaskID)
 		if err != nil {
 			return t.classify(err)
 		}
@@ -494,16 +535,19 @@ func (t *Turn) executeTool(ctx context.Context, name string, args json.RawMessag
 	case "set_subtask_done":
 		var in struct {
 			ID   int64 `json:"subtask_id"`
-			Done bool  `json:"done"`
+			Done *bool `json:"done"`
 		}
 		if err := decodeArgs(args, &in); err != nil {
 			return toolError(err), nil
 		}
-		st, err := t.svc.tasks.UpdateSubtask(ctx, in.ID, task.SubtaskUpdate{Done: &in.Done}, "ai")
+		if in.Done == nil {
+			return toolError(invalid("done", "is required")), nil
+		}
+		st, err := t.svc.tasks.UpdateSubtask(ctx, in.ID, task.SubtaskUpdate{Done: in.Done}, "ai")
 		if err != nil {
 			return t.classify(err)
 		}
-		item, err := t.svc.tasks.Get(ctx, strconv.FormatInt(st.TaskID, 10))
+		item, err := t.svc.tasks.GetByID(ctx, st.TaskID)
 		if err != nil {
 			return t.classify(err)
 		}
@@ -539,7 +583,7 @@ func (t *Turn) executeTool(ctx context.Context, name string, args json.RawMessag
 		if err := t.svc.tasks.DeleteSubtask(ctx, in.ID, "ai"); err != nil {
 			return t.classify(err)
 		}
-		item, err := t.svc.tasks.Get(ctx, strconv.FormatInt(taskID, 10))
+		item, err := t.svc.tasks.GetByID(ctx, taskID)
 		if err != nil {
 			return t.classify(err)
 		}
@@ -561,8 +605,13 @@ func decodeArgs(raw json.RawMessage, dst any) error {
 	if len(raw) == 0 || string(raw) == "null" {
 		raw = []byte("{}")
 	}
-	if err := json.Unmarshal(raw, dst); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
 		return invalid("arguments", "JSON 参数无法解析")
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return invalid("arguments", "JSON 参数后存在多余内容")
 	}
 	return nil
 }

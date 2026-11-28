@@ -159,6 +159,15 @@ func TestTaskLifecycle(t *testing.T) {
 		t.Fatalf("unexpected newest log: %v", newest)
 	}
 
+	rec = request(t, h, http.MethodGet, "/api/v1/logs?task=T001&limit=1", testToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("paged logs status = %d", rec.Code)
+	}
+	paged := decode(t, rec)
+	if paged["count"] != float64(1) || paged["has_more"] != true {
+		t.Fatalf("unexpected paged logs: %v", paged)
+	}
+
 	rec = request(t, h, http.MethodDelete, "/api/v1/tasks/T001", testToken)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("delete status = %d, body=%s", rec.Code, rec.Body.String())
@@ -357,5 +366,152 @@ func TestSubtaskLimitHTTP(t *testing.T) {
 	errBody, _ := decode(t, rec)["error"].(map[string]any)
 	if errBody["code"] != "subtask_limit" {
 		t.Fatalf("error code = %v", errBody["code"])
+	}
+}
+
+func TestPurgeTaskEndpoint(t *testing.T) {
+	h := newHandler(t)
+
+	rec := requestJSON(t, h, http.MethodPost, "/api/v1/tasks", testToken, map[string]any{"title": "彻底删除"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	item := taskBody(t, rec)
+	ref, _ := item["ref"].(string)
+
+	// Live tasks cannot be purged; soft-delete first.
+	rec = request(t, h, http.MethodDelete, "/api/v1/tasks/"+ref+"/purge", testToken)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("purge live status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	rec = request(t, h, http.MethodDelete, "/api/v1/tasks/"+ref, testToken)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("soft delete status = %d", rec.Code)
+	}
+	rec = request(t, h, http.MethodDelete, "/api/v1/tasks/"+ref+"/purge", testToken)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("purge status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	rec = request(t, h, http.MethodGet, "/api/v1/tasks/"+ref, testToken)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("purged task status = %d", rec.Code)
+	}
+	rec = request(t, h, http.MethodGet, "/api/v1/tasks?include_deleted=true", testToken)
+	if body := decode(t, rec); body["count"] != float64(0) {
+		t.Fatalf("purged task still listed: %v", body)
+	}
+}
+
+func TestReopenTaskAndStaleUpdate(t *testing.T) {
+	h := newHandler(t)
+	rec := requestJSON(t, h, http.MethodPost, "/api/v1/tasks", testToken, map[string]any{"title": "可重开"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d", rec.Code)
+	}
+	created := taskBody(t, rec)
+	updatedAt, _ := created["updated_at"].(string)
+
+	rec = requestJSON(t, h, http.MethodPost, "/api/v1/tasks/T001/complete", testToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("complete status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	completed := taskBody(t, rec)
+	if completed["status"] != "done" || completed["completed_at"] == nil {
+		t.Fatalf("unexpected completed task: %v", completed)
+	}
+
+	// The stale version must be rejected, not silently overwrite the completion.
+	rec = requestJSON(t, h, http.MethodPatch, "/api/v1/tasks/T001", testToken, map[string]any{
+		"title":               "可重开（改名）",
+		"expected_updated_at": updatedAt,
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale patch status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	errBody, _ := decode(t, rec)["error"].(map[string]any)
+	if errBody["code"] != "stale_update" {
+		t.Fatalf("stale code = %v", errBody["code"])
+	}
+
+	rec = requestJSON(t, h, http.MethodPost, "/api/v1/tasks/T001/reopen", testToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reopen status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	reopened := taskBody(t, rec)
+	if reopened["status"] != "todo" || reopened["completed_at"] != nil {
+		t.Fatalf("unexpected reopened task: %v", reopened)
+	}
+
+	// Reopening an already-open task is a conflict.
+	rec = requestJSON(t, h, http.MethodPost, "/api/v1/tasks/T001/reopen", testToken, nil)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("reopen open task status = %d", rec.Code)
+	}
+
+	// A correct version still succeeds.
+	rec = requestJSON(t, h, http.MethodPatch, "/api/v1/tasks/T001", testToken, map[string]any{
+		"title":               "可重开（改名）",
+		"expected_updated_at": reopened["updated_at"],
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fresh patch status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = requestJSON(t, h, http.MethodPost, "/api/v1/tasks/T001/cancel", testToken, map[string]any{"reason": "不做了"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cancel status = %d", rec.Code)
+	}
+	rec = requestJSON(t, h, http.MethodPost, "/api/v1/tasks/T001/reopen", testToken, nil)
+	if rec.Code != http.StatusOK || taskBody(t, rec)["status"] != "todo" {
+		t.Fatalf("reopen cancelled status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = request(t, h, http.MethodGet, "/api/v1/logs?task=T001", testToken)
+	logs, _ := decode(t, rec)["items"].([]any)
+	var sawReopen bool
+	for _, item := range logs {
+		if m, ok := item.(map[string]any); ok && m["action"] == "reopened" {
+			sawReopen = true
+		}
+	}
+	if !sawReopen {
+		t.Fatal("missing reopened audit entry")
+	}
+}
+
+func TestStrictJSONAndPayloadLimit(t *testing.T) {
+	h := newHandler(t)
+
+	rec := requestJSON(t, h, http.MethodPost, "/api/v1/tasks", testToken, map[string]any{
+		"title": "x",
+		"nope":  1,
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	raw := strings.NewReader(`{"title":"x"}{"title":"y"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", raw)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 1 MiB + a little, so the MaxBytesReader fires while decoding.
+	big := `{"title":"` + strings.Repeat("a", (1<<20)+16) + `"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(big))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	errBody, _ := decode(t, rec)["error"].(map[string]any)
+	if errBody["code"] != "payload_too_large" {
+		t.Fatalf("oversized code = %v", errBody["code"])
 	}
 }

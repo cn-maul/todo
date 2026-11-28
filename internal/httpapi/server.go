@@ -18,13 +18,14 @@ import (
 
 // Server holds the dependencies shared by handlers.
 type Server struct {
-	cfg     config.Config
-	db      *sql.DB
-	log     *slog.Logger
-	version string
-	tasks   *task.Service
-	llm     *settings.Service
-	chat    *chat.Service
+	cfg         config.Config
+	db          *sql.DB
+	log         *slog.Logger
+	version     string
+	tasks       *task.Service
+	llm         *settings.Service
+	chat        *chat.Service
+	chatLimiter *chatRateLimiter
 
 	tokenMu sync.RWMutex
 	token   string
@@ -34,15 +35,23 @@ type Server struct {
 func New(cfg config.Config, db *sql.DB, log *slog.Logger, version, token string, keyring *secret.Keyring) http.Handler {
 	tasks := task.NewService(db)
 	llm := settings.NewService(db, keyring, cfg, log)
+	var limiter *chatRateLimiter
+	if rl, err := config.ParseRateLimit(cfg.RateLimitChat); err != nil {
+		log.Warn("invalid TODO_RATE_LIMIT_CHAT; chat rate limiting disabled",
+			"value", cfg.RateLimitChat, "error", err)
+	} else {
+		limiter = newChatRateLimiter(rl)
+	}
 	s := &Server{
-		cfg:     cfg,
-		db:      db,
-		log:     log,
-		version: version,
-		token:   token,
-		tasks:   tasks,
-		llm:     llm,
-		chat:    chat.NewService(db, tasks, llm, cfg, log),
+		cfg:         cfg,
+		db:          db,
+		log:         log,
+		version:     version,
+		token:       token,
+		tasks:       tasks,
+		llm:         llm,
+		chat:        chat.NewService(db, tasks, llm, cfg, log),
+		chatLimiter: limiter,
 	}
 
 	mux := http.NewServeMux()
@@ -55,11 +64,13 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, version, token string,
 	mux.Handle("GET /api/v1/tasks/{ref}", s.protected(s.getTask))
 	mux.Handle("PATCH /api/v1/tasks/{ref}", s.protected(s.updateTask))
 	mux.Handle("DELETE /api/v1/tasks/{ref}", s.protected(s.deleteTask))
+	mux.Handle("DELETE /api/v1/tasks/{ref}/purge", s.protected(s.purgeTask))
 	mux.Handle("POST /api/v1/tasks/{ref}/complete", s.protected(s.completeTask))
 	mux.Handle("POST /api/v1/tasks/{ref}/block", s.protected(s.blockTask))
 	mux.Handle("POST /api/v1/tasks/{ref}/unblock", s.protected(s.unblockTask))
 	mux.Handle("POST /api/v1/tasks/{ref}/cancel", s.protected(s.cancelTask))
 	mux.Handle("POST /api/v1/tasks/{ref}/restore", s.protected(s.restoreTask))
+	mux.Handle("POST /api/v1/tasks/{ref}/reopen", s.protected(s.reopenTask))
 	mux.Handle("POST /api/v1/tasks/{ref}/subtasks", s.protected(s.addSubtask))
 	mux.Handle("PATCH /api/v1/subtasks/{id}", s.protected(s.updateSubtask))
 	mux.Handle("DELETE /api/v1/subtasks/{id}", s.protected(s.deleteSubtask))
@@ -68,9 +79,10 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, version, token string,
 	mux.Handle("GET /api/v1/chat/sessions", s.protected(s.listChatSessions))
 	mux.Handle("POST /api/v1/chat/sessions", s.protected(s.createChatSession))
 	mux.Handle("GET /api/v1/chat/sessions/{id}/messages", s.protected(s.listChatMessages))
-	mux.Handle("POST /api/v1/chat/sessions/{id}/messages", s.protected(s.sendChatMessage))
+	mux.Handle("GET /api/v1/chat/sessions/{id}/pending", s.protected(s.getPendingAction))
+	mux.Handle("POST /api/v1/chat/sessions/{id}/messages", s.protected(s.chatRateLimited(s.sendChatMessage)))
 	mux.Handle("POST /api/v1/chat/sessions/{id}/cancel", s.protected(s.cancelChat))
-	mux.Handle("POST /api/v1/chat/confirm", s.protected(s.confirmChatAction))
+	mux.Handle("POST /api/v1/chat/confirm", s.protected(s.chatRateLimited(s.confirmChatAction)))
 
 	mux.Handle("GET /api/v1/settings/llm", s.protected(s.getLLMSettings))
 	mux.Handle("PUT /api/v1/settings/llm", s.protected(s.updateLLMSettings))

@@ -106,6 +106,16 @@ func (s *Service) Get(ctx context.Context, ref string) (*Task, error) {
 	return t, nil
 }
 
+// GetByID returns a task by its internal numeric id. Unlike Get, it never
+// interprets the value as a T-number, which matters after a task is deleted
+// and its seq and id no longer line up with client-visible refs.
+func (s *Service) GetByID(ctx context.Context, id int64) (*Task, error) {
+	if id <= 0 {
+		return nil, ErrNotFound
+	}
+	return loadTaskByID(ctx, s.db, id, true)
+}
+
 // List returns tasks filtered by status, free text and updated_since.
 func (s *Service) List(ctx context.Context, f ListFilter) ([]Task, error) {
 	where := []string{"1=1"}
@@ -198,6 +208,9 @@ func (s *Service) Update(ctx context.Context, ref string, in UpdateInput, actor 
 	}
 	if t.DeletedAt != nil {
 		return nil, ErrConflict
+	}
+	if in.ExpectedUpdatedAt != nil && *in.ExpectedUpdatedAt != "" && *in.ExpectedUpdatedAt != t.UpdatedAt {
+		return nil, ErrStale
 	}
 
 	changes := make([]string, 0, 4)
@@ -481,6 +494,58 @@ func (s *Service) Cancel(ctx context.Context, ref, reason, actor string) (*Task,
 	return t, nil
 }
 
+// Reopen returns a done or cancelled task to the todo state. It clears the
+// terminal markers so the task can be worked on again; subtask checkboxes are
+// untouched. Reopening a deleted task is not allowed (restore first).
+func (s *Service) Reopen(ctx context.Context, ref, actor string) (*Task, error) {
+	actor, err := validActor(actor)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	t, err := loadTask(ctx, tx, ref, false)
+	if err != nil {
+		return nil, err
+	}
+	if t.DeletedAt != nil {
+		return nil, ErrConflict
+	}
+	if t.Status != StatusDone && t.Status != StatusCancelled {
+		return nil, ErrConflict
+	}
+
+	previous := t.Status
+	now := nextTimestamp(t.UpdatedAt)
+	t.Status = StatusTodo
+	t.CompletedAt = nil
+	t.CancelReason = ""
+	t.BlockedReason = ""
+	t.UpdatedAt = now
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE tasks SET status = 'todo', completed_at = NULL, cancel_reason = '',
+		 blocked_reason = '', updated_at = ? WHERE id = ?`,
+		now, t.ID,
+	); err != nil {
+		return nil, err
+	}
+	if err := writeAudit(ctx, tx, &t.ID, "reopened",
+		fmt.Sprintf("重新打开（原状态 %s）", previous), actor, now); err != nil {
+		return nil, err
+	}
+	if err := loadSubtasks(ctx, tx, t); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
 // Delete soft-deletes a task. The T-number is never reused.
 func (s *Service) Delete(ctx context.Context, ref, actor string) error {
 	return s.DeleteWithReason(ctx, ref, "", actor)
@@ -564,6 +629,47 @@ func (s *Service) Restore(ctx context.Context, ref, actor string) (*Task, error)
 		return nil, err
 	}
 	return t, nil
+}
+
+// Purge permanently removes a task that is already soft-deleted. Its subtasks
+// are deleted with it. Audit history is kept, detached from the deleted task,
+// and a final "purged" entry records the irreversible action. T-numbers are
+// never reused.
+func (s *Service) Purge(ctx context.Context, ref, actor string) error {
+	actor, err := validActor(actor)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	t, err := loadTask(ctx, tx, ref, false)
+	if err != nil {
+		return err
+	}
+	if t.DeletedAt == nil {
+		return ErrConflict
+	}
+	now := nextTimestamp(t.UpdatedAt)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE audit_logs SET task_id = NULL WHERE task_id = ?`, t.ID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM subtasks WHERE task_id = ?`, t.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, t.ID); err != nil {
+		return err
+	}
+	if err := writeAudit(ctx, tx, nil, "purged",
+		fmt.Sprintf("永久删除 %s「%s」", t.Ref, t.Title), actor, now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func loadTask(ctx context.Context, q dbtx, ref string, withSubtasks bool) (*Task, error) {

@@ -83,19 +83,21 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) updateTask(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Title     *string      `json:"title"`
-		NextStep  *string      `json:"next_step"`
-		Status    *task.Status `json:"status"`
-		SortOrder *int         `json:"sort_order"`
+		Title             *string      `json:"title"`
+		NextStep          *string      `json:"next_step"`
+		Status            *task.Status `json:"status"`
+		SortOrder         *int         `json:"sort_order"`
+		ExpectedUpdatedAt *string      `json:"expected_updated_at"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
 	t, err := s.tasks.Update(r.Context(), r.PathValue("ref"), task.UpdateInput{
-		Title:     body.Title,
-		NextStep:  body.NextStep,
-		Status:    body.Status,
-		SortOrder: body.SortOrder,
+		Title:             body.Title,
+		NextStep:          body.NextStep,
+		Status:            body.Status,
+		SortOrder:         body.SortOrder,
+		ExpectedUpdatedAt: body.ExpectedUpdatedAt,
 	}, "user")
 	if err != nil {
 		s.taskError(w, r, err)
@@ -106,6 +108,14 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 	if err := s.tasks.Delete(r.Context(), r.PathValue("ref"), "user"); err != nil {
+		s.taskError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) purgeTask(w http.ResponseWriter, r *http.Request) {
+	if err := s.tasks.Purge(r.Context(), r.PathValue("ref"), "user"); err != nil {
 		s.taskError(w, r, err)
 		return
 	}
@@ -168,6 +178,15 @@ func (s *Server) cancelTask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) restoreTask(w http.ResponseWriter, r *http.Request) {
 	t, err := s.tasks.Restore(r.Context(), r.PathValue("ref"), "user")
+	if err != nil {
+		s.taskError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toTaskJSON(*t))
+}
+
+func (s *Server) reopenTask(w http.ResponseWriter, r *http.Request) {
+	t, err := s.tasks.Reopen(r.Context(), r.PathValue("ref"), "user")
 	if err != nil {
 		s.taskError(w, r, err)
 		return
@@ -252,16 +271,20 @@ func (s *Server) listLogs(w http.ResponseWriter, r *http.Request) {
 		f.Before = n
 	}
 
-	items, err := s.tasks.Logs(r.Context(), f)
+	page, err := s.tasks.LogsPage(r.Context(), f)
 	if err != nil {
 		s.taskError(w, r, err)
 		return
 	}
-	out := make([]auditLogJSON, 0, len(items))
-	for _, l := range items {
+	out := make([]auditLogJSON, 0, len(page.Items))
+	for _, l := range page.Items {
 		out = append(out, toAuditLogJSON(l))
 	}
-	writeJSON(w, http.StatusOK, auditLogListJSON{Items: out, Count: len(out)})
+	writeJSON(w, http.StatusOK, auditLogListJSON{
+		Items:   out,
+		Count:   len(out),
+		HasMore: page.HasMore,
+	})
 }
 
 func (s *Server) taskError(w http.ResponseWriter, r *http.Request, err error) {
@@ -283,6 +306,9 @@ func (s *Server) taskError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, task.ErrSubtaskLimit):
 		writeError(w, http.StatusConflict, "subtask_limit",
 			fmt.Sprintf("a task may have at most %d subtasks", task.MaxSubtasksPerTask))
+	case errors.Is(err, task.ErrStale):
+		writeError(w, http.StatusConflict, "stale_update",
+			"task was modified by someone else; reload and try again")
 	case errors.Is(err, task.ErrConflict):
 		writeError(w, http.StatusConflict, "conflict", "operation not allowed in the current state")
 	default:
@@ -294,21 +320,51 @@ func (s *Server) taskError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
+// decodeJSON strictly decodes a JSON request body: unknown fields, trailing
+// data and oversized bodies are rejected instead of being silently ignored.
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		writeDecodeError(w, err)
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_request",
+			"unexpected data after JSON body")
 		return false
 	}
 	return true
 }
 
+// decodeOptionalJSON is decodeJSON but accepts an entirely empty body.
 func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	err := json.NewDecoder(r.Body).Decode(dst)
-	if err == nil || errors.Is(err, io.EOF) {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	err := dec.Decode(dst)
+	if err == nil {
+		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid_request",
+				"unexpected data after JSON body")
+			return false
+		}
 		return true
 	}
-	writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	writeDecodeError(w, err)
 	return false
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large",
+			fmt.Sprintf("request body must be at most %d bytes", maxBodyBytes))
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
 }
 
 func parsePathID(w http.ResponseWriter, r *http.Request, field string) (int64, bool) {

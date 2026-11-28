@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -342,11 +343,13 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (PublicConfig, error) 
 	}
 	key := strings.TrimSpace(in.APIKey)
 	if key == "" {
+		currentEndpoint := ""
 		if st == nil {
 			// Saving from the first-run wizard may keep the bootstrap key:
 			// an empty api_key means "keep the effective key", including the
 			// one currently supplied by the environment.
 			key = strings.TrimSpace(s.cfg.BootstrapLLM.APIKey)
+			currentEndpoint = s.cfg.BootstrapLLM.Endpoint
 			if key == "" {
 				return PublicConfig{}, &ValidationError{Field: "api_key", Message: "api_key is required"}
 			}
@@ -356,6 +359,13 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (PublicConfig, error) 
 				return PublicConfig{}, fmt.Errorf("%w: %v", ErrStoredKeyUnavailable, derr)
 			}
 			key = string(existing)
+			currentEndpoint = st.endpoint
+		}
+		if currentEndpoint != "" && !sameEndpointOrigin(endpoint, currentEndpoint) {
+			return PublicConfig{}, &ValidationError{
+				Field:   "api_key",
+				Message: "api_key is required when changing the endpoint origin",
+			}
 		}
 	}
 	if err := validateAPIKey(key); err != nil {
@@ -587,6 +597,11 @@ func (s *Service) credentials(ctx context.Context, in ProbeInput) (endpoint, key
 		if rerr == nil {
 			if endpoint == "" {
 				endpoint = cur.Endpoint
+			} else if key == "" && !sameEndpointOrigin(endpoint, cur.Endpoint) {
+				return "", "", "", &ValidationError{
+					Field:   "api_key",
+					Message: "api_key is required when changing the endpoint origin",
+				}
 			}
 			if key == "" {
 				key = cur.APIKey
@@ -622,6 +637,18 @@ func (s *Service) detectClient(ctx context.Context, endpoint, key, protocol stri
 		return "", nil, err
 	}
 	return client.Protocol(), client, nil
+}
+
+func sameEndpointOrigin(a, b string) bool {
+	au, err := url.Parse(a)
+	if err != nil || au.Scheme == "" || au.Host == "" {
+		return false
+	}
+	bu, err := url.Parse(b)
+	if err != nil || bu.Scheme == "" || bu.Host == "" {
+		return false
+	}
+	return strings.EqualFold(au.Scheme, bu.Scheme) && strings.EqualFold(au.Host, bu.Host)
 }
 
 func normalizeProtocol(raw string) (string, error) {

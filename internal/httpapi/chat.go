@@ -1,10 +1,10 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"sync"
@@ -14,7 +14,10 @@ import (
 	"github.com/cn-maul/todo/internal/settings"
 )
 
-const sseHeartbeat = 15 * time.Second
+const (
+	sseHeartbeat    = 15 * time.Second
+	sseWriteTimeout = 10 * time.Second
+)
 
 func (s *Server) listChatSessions(w http.ResponseWriter, r *http.Request) {
 	limit := 50
@@ -69,12 +72,13 @@ func (s *Server) sendChatMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Content string `json:"content"`
+		Content   string `json:"content"`
+		RequestID string `json:"request_id"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	turn, err := s.chat.BeginTurn(r.Context(), id, body.Content)
+	turn, err := s.chat.BeginTurn(r.Context(), id, body.Content, body.RequestID)
 	if err != nil {
 		s.chatError(w, r, err)
 		return
@@ -86,7 +90,7 @@ func (s *Server) sendChatMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", "streaming unsupported")
 		return
 	}
-	stop := startHeartbeat(stream)
+	stop := startHeartbeat(stream, func() { s.chat.Cancel(id) })
 	defer stop()
 
 	if err := turn.Run(stream); err != nil && r.Context().Err() == nil {
@@ -119,13 +123,27 @@ func (s *Server) confirmChatAction(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", "streaming unsupported")
 		return
 	}
-	stop := startHeartbeat(stream)
+	sessionID := turn.SessionID()
+	stop := startHeartbeat(stream, func() { s.chat.Cancel(sessionID) })
 	defer stop()
 
 	if err := turn.Confirm(stream); err != nil && r.Context().Err() == nil {
 		s.log.Warn("chat confirm stream ended with error",
 			"request_id", requestIDFrom(r.Context()), "action_id", body.ActionID, "error", err)
 	}
+}
+
+func (s *Server) getPendingAction(w http.ResponseWriter, r *http.Request) {
+	id, ok := parsePathID(w, r, "id")
+	if !ok {
+		return
+	}
+	action, err := s.chat.PendingForSession(r.Context(), id)
+	if err != nil {
+		s.chatError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"action": action})
 }
 
 func (s *Server) cancelChat(w http.ResponseWriter, r *http.Request) {
@@ -165,6 +183,10 @@ func (s *Server) chatError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusConflict, "action_used", "该操作已经处理过了")
 	case errors.Is(err, chat.ErrActionExpired):
 		writeError(w, http.StatusConflict, "action_expired", "确认已过期，请重新发起操作")
+	case errors.Is(err, chat.ErrDuplicateRequest):
+		writeError(w, http.StatusConflict, "duplicate_request", "该消息已提交，请勿重复发送")
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, "llm_upstream_error", "LLM 响应超时，请稍后再试")
 	case errors.Is(err, settings.ErrNotConfigured):
 		writeError(w, http.StatusServiceUnavailable, "llm_not_configured", "请先在设置中配置 LLM")
 	case errors.Is(err, settings.ErrStoredKeyUnavailable):
@@ -182,6 +204,7 @@ type sseWriter struct {
 	mu sync.Mutex
 	w  http.ResponseWriter
 	f  http.Flusher
+	rc *http.ResponseController
 }
 
 func newSSEWriter(w http.ResponseWriter) (*sseWriter, error) {
@@ -196,7 +219,23 @@ func newSSEWriter(w http.ResponseWriter) (*sseWriter, error) {
 	h.Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	f.Flush()
-	return &sseWriter{w: w, f: f}, nil
+	return &sseWriter{w: w, f: f, rc: http.NewResponseController(w)}, nil
+}
+
+// write applies a per-event deadline so a client that stops reading cannot
+// block the handler (and the session's single-flight lock) forever.
+func (s *sseWriter) write(p []byte) error {
+	if s.rc != nil {
+		_ = s.rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+	}
+	_, err := s.w.Write(p)
+	if err == nil {
+		s.f.Flush()
+	}
+	if s.rc != nil {
+		_ = s.rc.SetWriteDeadline(time.Time{})
+	}
+	return err
 }
 
 func (s *sseWriter) Emit(event string, data any) error {
@@ -206,24 +245,19 @@ func (s *sseWriter) Emit(event string, data any) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, payload); err != nil {
-		return err
-	}
-	s.f.Flush()
-	return nil
+	return s.write([]byte(fmt.Sprintf("event: %s\ndata: %s\n\n", event, payload)))
 }
 
 func (s *sseWriter) ping() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := io.WriteString(s.w, ": ping\n\n"); err != nil {
-		return err
-	}
-	s.f.Flush()
-	return nil
+	return s.write([]byte(": ping\n\n"))
 }
 
-func startHeartbeat(stream *sseWriter) func() {
+// startHeartbeat pings an otherwise idle stream. onFailure runs once if a
+// ping fails, letting the caller cancel the turn instead of waiting for the
+// client to time out.
+func startHeartbeat(stream *sseWriter, onFailure func()) func() {
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -235,6 +269,9 @@ func startHeartbeat(stream *sseWriter) func() {
 			select {
 			case <-ticker.C:
 				if stream.ping() != nil {
+					if onFailure != nil {
+						onFailure()
+					}
 					return
 				}
 			case <-done:

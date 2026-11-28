@@ -77,11 +77,14 @@ type CreateInput struct {
 }
 
 // UpdateInput uses pointers so "not provided" is distinguishable from "empty".
+// ExpectedUpdatedAt enables optimistic concurrency: when set, the write is
+// rejected with ErrStale unless it still matches the stored updated_at.
 type UpdateInput struct {
-	Title     *string
-	NextStep  *string
-	Status    *Status
-	SortOrder *int
+	Title             *string
+	NextStep          *string
+	Status            *Status
+	SortOrder         *int
+	ExpectedUpdatedAt *string
 }
 
 // SubtaskInput is the input for AddSubtask.
@@ -112,6 +115,12 @@ type LogFilter struct {
 	Before  int64
 }
 
+// LogPage is one page of audit entries plus a pagination signal.
+type LogPage struct {
+	Items   []AuditLog
+	HasMore bool
+}
+
 const (
 	MaxTitle            = 200
 	MaxNextStep         = 500
@@ -133,6 +142,9 @@ var (
 	ErrConflict = errors.New("conflict")
 	// ErrSubtaskLimit means the per-task subtask cap has been reached.
 	ErrSubtaskLimit = errors.New("subtask limit reached")
+	// ErrStale means the client edited a version of the task that has since
+	// changed; the caller should reload instead of silently overwriting.
+	ErrStale = errors.New("task was modified by someone else")
 )
 
 // ValidationError maps to HTTP 400.

@@ -63,6 +63,9 @@ func LoadOrCreate(dataDir, encoded string) (*Keyring, error) {
 		if len(key) != KeyBytes {
 			return nil, fmt.Errorf("master key file %s must contain exactly %d bytes", path, KeyBytes)
 		}
+		if err := ensurePrivate(path); err != nil {
+			return nil, err
+		}
 		return New(key)
 	case errors.Is(err, os.ErrNotExist):
 		// Generate below.
@@ -149,6 +152,22 @@ func decodeKey(encoded string) ([]byte, error) {
 		return key, nil
 	}
 	return nil, fmt.Errorf("invalid base64: %v", lastErr)
+}
+
+// ensurePrivate tightens an existing master-key file that was copied or edited
+// with group/world permissions.
+func ensurePrivate(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat master key file: %w", err)
+	}
+	if info.Mode().Perm()&0o077 == 0 {
+		return nil
+	}
+	if err := os.Chmod(path, keyFileMode); err != nil {
+		return fmt.Errorf("tighten master key file permissions: %w", err)
+	}
+	return nil
 }
 
 func writeFileAtomic(dir, path string, data []byte) error {

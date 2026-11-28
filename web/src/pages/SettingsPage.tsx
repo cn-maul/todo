@@ -61,6 +61,15 @@ const PRESETS = [
   },
 ];
 
+function endpointOrigin(value: string): string {
+  try {
+    const parsed = new URL(value.trim());
+    return `${parsed.protocol}//${parsed.host}`.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
 function presetFor(config?: LLMConfig): string {
   if (!config) return "custom";
   const match = PRESETS.find(
@@ -260,7 +269,15 @@ function LLMForm({
   const [testResult, setTestResult] = useState<LLMTestResponse | null>(null);
 
   const savedKeySet = Boolean(config?.api_key_set) && !loadError;
-  const needsKey = !savedKeySet;
+  const savedEndpoint = config?.endpoint ?? "";
+  const originChanged =
+    savedEndpoint !== "" &&
+    endpoint.trim() !== "" &&
+    endpointOrigin(endpoint) !== "" &&
+    endpointOrigin(endpoint) !== endpointOrigin(savedEndpoint);
+  // The backend refuses to reuse a stored key across origins. Reflect that
+  // rule in the form instead of letting the user discover it via an error.
+  const needsKey = !savedKeySet || originChanged;
   const httpEndpoint = endpoint.trim().toLowerCase().startsWith("http://");
 
   const probe = useMutation({
@@ -316,7 +333,11 @@ function LLMForm({
     !save.isPending;
   const canProbe =
     endpoint.trim() !== "" && (!needsKey || apiKey.trim() !== "") && !probe.isPending;
-  const canTest = endpoint.trim() !== "" && model.trim() !== "" && !test.isPending;
+  const canTest =
+    endpoint.trim() !== "" &&
+    model.trim() !== "" &&
+    (!needsKey || apiKey.trim() !== "") &&
+    !test.isPending;
   const pageError =
     errorMessage(save.error) ||
     errorMessage(clear.error) ||
@@ -438,13 +459,20 @@ function LLMForm({
             type="password"
             autoComplete="off"
             placeholder={
-              savedKeySet
-                ? `已保存（末 4 位 ${config?.api_key_hint || "****"}），留空不修改`
-                : "请输入 API Key"
+              originChanged
+                ? "Endpoint 已更换，请重新输入 API Key"
+                : savedKeySet
+                  ? `已保存（末 4 位 ${config?.api_key_hint || "****"}），留空不修改`
+                  : "请输入 API Key"
             }
             value={apiKey}
             onChange={(event) => setApiKey(event.target.value)}
           />
+          {originChanged ? (
+            <span className="text-xs text-amber-600 dark:text-amber-400">
+              更换 Endpoint 的协议/主机/端口后，已保存的 Key 不会被复用；请重新输入。
+            </span>
+          ) : null}
         </label>
 
         {models.length > 0 ? (

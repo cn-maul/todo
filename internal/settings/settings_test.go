@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -43,7 +44,7 @@ func TestSaveMasksKeyAndDatabaseWins(t *testing.T) {
 	cfg := config.Config{
 		AllowHTTPLLM: true,
 		BootstrapLLM: config.LLMBootstrap{
-			Endpoint: "https://env.example.com/v1",
+			Endpoint: "https://127.0.0.1:8443/v1",
 			APIKey:   "env-key-9999",
 			Model:    "env-model",
 			Protocol: "openai-chat",
@@ -190,6 +191,8 @@ func TestValidateEndpointRejectsUnsafeTargets(t *testing.T) {
 		{name: "http disabled", raw: "http://127.0.0.1:11434/v1", allow: false, wantErr: true},
 		{name: "local ollama", raw: "http://127.0.0.1:11434/v1/", allow: true, want: "http://127.0.0.1:11434/v1"},
 		{name: "private ip", raw: "https://192.168.1.20:8443/v1/", allow: true, want: "https://192.168.1.20:8443/v1"},
+		{name: "ipv6 no port", raw: "https://[::1]/v1/", allow: true, want: "https://[::1]/v1"},
+		{name: "ipv6 with port", raw: "https://[::1]:8443/v1", allow: true, want: "https://[::1]:8443/v1"},
 		{name: "query", raw: "https://example.com/v1?key=x", allow: true, wantErr: true},
 		{name: "userinfo", raw: "https://user:pass@example.com/v1", allow: true, wantErr: true},
 		{name: "scheme", raw: "ftp://example.com/v1", allow: true, wantErr: true},
@@ -334,5 +337,54 @@ func TestUsageSummary(t *testing.T) {
 	}
 	if _, err := svc.Usage(ctx, 0); err == nil {
 		t.Fatal("days=0 should be rejected")
+	}
+}
+
+func TestChangingEndpointOriginRequiresNewKey(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestService(t, config.Config{AllowHTTPLLM: true})
+
+	const key = "sk-origin-bound-9999"
+	if _, err := svc.Save(ctx, SaveInput{
+		Endpoint: "https://127.0.0.1:8443/v1",
+		Model:    "model-a",
+		Protocol: "openai-chat",
+		APIKey:   key,
+	}); err != nil {
+		t.Fatalf("initial Save: %v", err)
+	}
+
+	assertKeyRequired := func(t *testing.T, err error) {
+		t.Helper()
+		var ve *ValidationError
+		if !errors.As(err, &ve) || ve.Field != "api_key" {
+			t.Fatalf("expected api_key validation error, got %v", err)
+		}
+	}
+
+	// A different port is a different origin: the stored key must not travel.
+	_, err := svc.Save(ctx, SaveInput{
+		Endpoint: "https://127.0.0.1:9443/v1",
+		Model:    "model-b",
+		Protocol: "openai-chat",
+	})
+	assertKeyRequired(t, err)
+
+	// Probe/Test share the same credential path.
+	_, err = svc.Probe(ctx, ProbeInput{
+		Endpoint: "https://127.0.0.1:9443/v1",
+		Model:    "model-b",
+		Protocol: "openai-chat",
+		Force:    true,
+	})
+	assertKeyRequired(t, err)
+
+	// Same origin, different path remains a convenience-supported change.
+	if _, err := svc.Save(ctx, SaveInput{
+		Endpoint: "https://127.0.0.1:8443/v2",
+		Model:    "model-c",
+		Protocol: "openai-chat",
+	}); err != nil {
+		t.Fatalf("same-origin Save without key: %v", err)
 	}
 }
