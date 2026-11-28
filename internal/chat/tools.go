@@ -17,14 +17,18 @@ type toolResult struct {
 	Data    any    `json:"data,omitempty"`
 }
 
-func okResult(message string, data any) string {
-	b, _ := json.Marshal(toolResult{OK: true, Message: message, Data: data})
+// JSON renders the payload for the model.
+func (r toolResult) JSON() string {
+	b, _ := json.Marshal(r)
 	return string(b)
 }
 
-func errResult(err error) string {
-	b, _ := json.Marshal(toolResult{OK: false, Error: err.Error()})
-	return string(b)
+func okResult(message string, data any) toolResult {
+	return toolResult{OK: true, Message: message, Data: data}
+}
+
+func errResult(err error) toolResult {
+	return toolResult{OK: false, Error: err.Error()}
 }
 
 func toolDef(name, description, parameters string) rosetta.ToolDefinition {
@@ -67,9 +71,10 @@ func toolDefinitions() []rosetta.ToolDefinition {
 	}
 }
 
-// executeTool runs one tool call against the task service and returns the
-// JSON result string for the model.
-func (s *Service) executeTool(ctx context.Context, name string, args json.RawMessage) string {
+// executeTool runs one tool call against the task service. The returned
+// payload is JSON for the model; Summary (when non-empty) is surfaced to
+// clients as a tool action.
+func (s *Service) executeTool(ctx context.Context, name string, args json.RawMessage) toolResult {
 	switch name {
 	case "list_tasks":
 		var in struct {

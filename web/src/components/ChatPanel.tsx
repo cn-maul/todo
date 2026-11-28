@@ -37,6 +37,17 @@ export default function ChatPanel({ client }: { client: APIClient }) {
     onError: (err: unknown) => setError(errorMessage(err)),
   });
 
+  // Never require the user to press "new session": create the first one
+  // automatically. The ref guards against StrictMode double-invocation.
+  const autoCreated = useRef(false);
+  useEffect(() => {
+    if (autoCreated.current || sessionsQuery.isLoading) return;
+    if (sessions.length === 0 && !createSessionMutation.isPending) {
+      autoCreated.current = true;
+      createSessionMutation.mutate();
+    }
+  }, [sessionsQuery.isLoading, sessions.length, createSessionMutation]);
+
   const deleteSessionMutation = useMutation({
     mutationFn: (id: number) => client.deleteSession(id),
     onSuccess: (_data, id) => {
@@ -51,10 +62,15 @@ export default function ChatPanel({ client }: { client: APIClient }) {
     onMutate: () => {
       setError("");
     },
-    onSuccess: () => {
+    onSuccess: (data) => {
       setContent("");
       queryClient.invalidateQueries({ queryKey: ["chat-messages", sessionId] });
       queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      // The AI may have created/updated/deleted tasks via tools — refresh
+      // the task list immediately so changes appear without a manual reload.
+      if (data.actions?.length) {
+        queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      }
     },
     onError: (err: unknown) => setError(errorMessage(err)),
   });
@@ -128,11 +144,7 @@ export default function ChatPanel({ client }: { client: APIClient }) {
           <div className="flex size-11 items-center justify-center rounded-2xl bg-surface-secondary text-muted">
             <SparklesIcon className="size-5" />
           </div>
-          <p className="text-sm text-muted">
-            点右上角 + 新建会话，
-            <br />
-            然后告诉我要做什么任务
-          </p>
+          <p className="text-sm text-muted">正在准备会话…</p>
         </div>
       ) : (
         <ScrollShadow className="min-h-0 flex-1 rounded-2xl border border-border bg-background">

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { NavLink } from "react-router";
+import { NavLink, useLocation } from "react-router";
 import { Button, Tooltip } from "@heroui/react";
 import { CloseIcon, LogoutIcon, SparklesIcon } from "./icons";
 import ChatPanel from "./ChatPanel";
@@ -34,6 +34,10 @@ export default function PageShell({
   const [chatOpen, setChatOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 768,
   );
+  // The chat sidebar only makes sense next to the task list; keep settings
+  // focused and full-width.
+  const { pathname } = useLocation();
+  const chatEnabled = pathname !== "/settings";
 
   return (
     <div className="flex min-h-dvh bg-background text-foreground">
@@ -56,17 +60,19 @@ export default function PageShell({
                   设置
                 </NavLink>
               </nav>
-              <Tooltip>
-                <Button
-                  isIconOnly
-                  aria-label="切换对话面板"
-                  variant={chatOpen ? "primary" : "ghost"}
-                  onPress={() => setChatOpen((open) => !open)}
-                >
-                  {chatOpen ? <CloseIcon className="size-4" /> : <SparklesIcon className="size-4" />}
-                </Button>
-                <Tooltip.Content>{chatOpen ? "收起对话" : "打开对话"}</Tooltip.Content>
-              </Tooltip>
+              {chatEnabled ? (
+                <Tooltip>
+                  <Button
+                    isIconOnly
+                    aria-label="切换对话面板"
+                    variant={chatOpen ? "primary" : "ghost"}
+                    onPress={() => setChatOpen((open) => !open)}
+                  >
+                    {chatOpen ? <CloseIcon className="size-4" /> : <SparklesIcon className="size-4" />}
+                  </Button>
+                  <Tooltip.Content>{chatOpen ? "收起对话" : "打开对话"}</Tooltip.Content>
+                </Tooltip>
+              ) : null}
               <Tooltip>
                 <Button isIconOnly aria-label="退出登录" variant="ghost" onPress={onLogout}>
                   <LogoutIcon className="size-4" />
@@ -80,7 +86,7 @@ export default function PageShell({
 
       </div>
 
-      {chatOpen ? (
+      {chatEnabled && chatOpen ? (
         <aside className="fixed inset-y-0 right-0 z-20 flex w-[380px] max-w-[85vw] flex-col border-l border-border bg-surface shadow-2xl md:static md:z-auto md:w-[400px] md:max-w-none md:shrink-0 md:shadow-none">
           <div className="flex items-center justify-between border-b border-border px-4 py-3">
             <div className="flex items-center gap-2">

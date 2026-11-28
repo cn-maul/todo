@@ -145,12 +145,15 @@ export class APIClient {
       `/api/v1/chat/sessions/${sessionId}/messages`,
     ) as Promise<{ items: ChatMessage[] }>;
   }
-  sendMessage(sessionId: number, content: string): Promise<{ reply: string }> {
+  sendMessage(
+    sessionId: number,
+    content: string,
+  ): Promise<{ reply: string; actions?: { tool: string; ok: boolean; summary?: string }[] }> {
     return this.request(
       "POST",
       `/api/v1/chat/sessions/${sessionId}/messages`,
       { content },
-    ) as Promise<{ reply: string }>;
+    ) as Promise<{ reply: string; actions?: { tool: string; ok: boolean; summary?: string }[] }>;
   }
 
   // Settings

@@ -56,10 +56,10 @@ func (s *Server) sendChatMessage(w http.ResponseWriter, r *http.Request) {
 	if err := decodeBody(w, r, &in); err != nil {
 		return
 	}
-	reply, err := s.chat.Send(r.Context(), id, in.Content)
+	reply, actions, err := s.chat.Send(r.Context(), id, in.Content)
 	if err != nil {
 		mapError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"reply": reply})
+	writeJSON(w, http.StatusOK, map[string]any{"reply": reply, "actions": actions})
 }

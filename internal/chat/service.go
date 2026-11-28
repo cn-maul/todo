@@ -132,47 +132,56 @@ func (s *Service) GetSession(ctx context.Context, id int64) (*Session, error) {
 	return &se, nil
 }
 
+// ToolAction records one tool execution performed during a turn, so clients
+// can refresh their task views and see what the AI actually did.
+type ToolAction struct {
+	Tool    string `json:"tool"`
+	OK      bool   `json:"ok"`
+	Summary string `json:"summary,omitempty"`
+}
+
 // Send appends the user message, runs the agent loop (LLM + task tools) and
-// returns the assistant's final text. Tool calls happen inside this call and
-// are not persisted; only the two final messages are stored.
-func (s *Service) Send(ctx context.Context, sessionID int64, content string) (string, error) {
+// returns the assistant's final text plus the tool actions it performed.
+// Tool calls happen inside this call and are not persisted; only the two
+// final messages are stored.
+func (s *Service) Send(ctx context.Context, sessionID int64, content string) (string, []ToolAction, error) {
 	content = strings.TrimSpace(content)
 	if content == "" {
-		return "", &ValidationError{Message: "content is required"}
+		return "", nil, &ValidationError{Message: "content is required"}
 	}
 	if utf8.RuneCountInString(content) > MaxMessageRunes {
-		return "", &ValidationError{Message: "content is too long"}
+		return "", nil, &ValidationError{Message: "content is too long"}
 	}
 	if _, err := s.GetSession(ctx, sessionID); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	client, model, err := s.llm.ChatClient(ctx)
 	if err != nil {
 		if errors.Is(err, settings.ErrNotConfigured) {
-			return "", ErrLLMNotConfigured
+			return "", nil, ErrLLMNotConfigured
 		}
-		return "", err
+		return "", nil, err
 	}
 
 	now := nowString()
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO chat_messages (session_id, role, content, created_at) VALUES (?, ?, ?, ?)`,
 		sessionID, RoleUser, content, now); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	s.touchSession(ctx, sessionID, content)
 
-	reply, err := s.loop(ctx, client, model, sessionID)
+	reply, actions, err := s.loop(ctx, client, model, sessionID)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO chat_messages (session_id, role, content, created_at) VALUES (?, ?, ?, ?)`,
 		sessionID, RoleAssistant, reply, nowString()); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	s.touchSession(ctx, sessionID, "")
-	return reply, nil
+	return reply, actions, nil
 }
 
 // ValidationError maps to HTTP 400.
@@ -189,18 +198,22 @@ const systemPrompt = `你是这个自托管 Todo 系统的任务管理助手。�
 3. "做完了/完成了"用 update_task 把 done 设为 true；"不做了要删掉"才用 delete_task。
    父任务还有未完成子任务时无法标记完成，需先完成子任务。
 4. 改动前先确认指的是哪一条任务；有歧义先问，不要猜。
-5. 调用工具后，用一两句话总结改了什么（带任务 id），不要复述整个列表。
-6. 你可以简短回答与任务无关的简单问题，但不做长篇写作、代码生成或其他无关任务；
+5. 只有在工具返回 ok=true 之后才能说"已创建/已修改/已删除"；工具返回失败时，
+   如实告诉用户失败原因，绝不能声称操作成功。
+6. 调用工具后，用一两句话总结改了什么（带任务 id），不要复述整个列表。
+7. 你可以简短回答与任务无关的简单问题，但不做长篇写作、代码生成或其他无关任务；
    适时把话题拉回任务。
-7. 用简体中文，简洁直接。`
+8. 用简体中文，简洁直接。`
 
-// loop runs up to maxIterations LLM/tool rounds and returns the final text.
-func (s *Service) loop(ctx context.Context, client *rosetta.Client, model string, sessionID int64) (string, error) {
+// loop runs up to maxIterations LLM/tool rounds and returns the final text
+// plus the tool actions performed along the way.
+func (s *Service) loop(ctx context.Context, client *rosetta.Client, model string, sessionID int64) (string, []ToolAction, error) {
 	messages, err := s.buildHistory(ctx, sessionID)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
+	var actions []ToolAction
 	for iteration := 0; iteration < s.maxIterations; iteration++ {
 		req := &rosetta.ChatRequest{
 			Model:    model,
@@ -210,7 +223,7 @@ func (s *Service) loop(ctx context.Context, client *rosetta.Client, model string
 		}
 		resp, err := client.Chat(ctx, req)
 		if err != nil {
-			return "", &UpstreamError{Message: upstreamMessage(err)}
+			return "", nil, &UpstreamError{Message: upstreamMessage(err)}
 		}
 
 		var text string
@@ -233,16 +246,19 @@ func (s *Service) loop(ctx context.Context, client *rosetta.Client, model string
 			if text == "" {
 				text = "（模型没有返回内容，请重试）"
 			}
-			return text, nil
+			return text, actions, nil
 		}
 
 		messages = append(messages, rosetta.AssistantBlocks(resp.Content...))
 		for _, call := range calls {
 			result := s.executeTool(ctx, call.ToolName, jsonArgs(call.Arguments))
-			messages = append(messages, rosetta.ToolResult(call.ToolCallID, call.ToolName, result))
+			messages = append(messages, rosetta.ToolResult(call.ToolCallID, call.ToolName, result.JSON()))
+			if result.Message != "" {
+				actions = append(actions, ToolAction{Tool: call.ToolName, OK: result.OK, Summary: result.Message})
+			}
 		}
 	}
-	return "", fmt.Errorf("工具调用超过 %d 次仍未完成，请简化请求后重试", s.maxIterations)
+	return "", nil, fmt.Errorf("工具调用超过 %d 次仍未完成，请简化请求后重试", s.maxIterations)
 }
 
 // buildHistory replays the last historyMessages stored messages as plain
