@@ -1,25 +1,11 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { Button, Card, Input } from "@heroui/react";
-import { APIClient, errorMessage, fetchHealth, type Health } from "../lib/api";
+import { APIClient, errorMessage } from "../lib/api";
 
 export default function ConnectPage({ onConnected }: { onConnected: (token: string) => void }) {
   const [token, setToken] = useState("");
-  const [health, setHealth] = useState<Health | null>(null);
-  const [healthError, setHealthError] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    fetchHealth(controller.signal)
-      .then((data) => {
-        if (!controller.signal.aborted) setHealth(data);
-      })
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted) setHealthError(errorMessage(err));
-      });
-    return () => controller.abort();
-  }, []);
 
   async function connect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -28,7 +14,7 @@ export default function ConnectPage({ onConnected }: { onConnected: (token: stri
     setBusy(true);
     setError("");
     try {
-      await new APIClient(value).meta();
+      await new APIClient(value).listTasks();
       onConnected(value);
     } catch (err) {
       setError(errorMessage(err));
@@ -52,13 +38,7 @@ export default function ConnectPage({ onConnected }: { onConnected: (token: stri
         <Card>
           <Card.Header>
             <Card.Title>连接服务</Card.Title>
-            <Card.Description>
-              {health
-                ? `服务端 ${health.version} · API v${health.api_version}`
-                : healthError
-                  ? `无法连接：${healthError}`
-                  : "正在检测服务状态…"}
-            </Card.Description>
+            <Card.Description>输入服务端生成的 API Token 进行连接。</Card.Description>
           </Card.Header>
           <Card.Content>
             <form className="space-y-3" onSubmit={connect}>
