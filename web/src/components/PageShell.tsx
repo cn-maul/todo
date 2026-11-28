@@ -87,7 +87,7 @@ export default function PageShell({
       </div>
 
       {chatEnabled && chatOpen ? (
-        <aside className="fixed inset-y-0 right-0 z-20 flex w-[380px] max-w-[85vw] flex-col border-l border-border bg-surface shadow-2xl md:static md:z-auto md:w-[400px] md:max-w-none md:shrink-0 md:shadow-none">
+        <aside className="fixed inset-y-0 right-0 z-20 flex w-[380px] max-w-[85vw] flex-col overflow-hidden border-l border-border bg-surface shadow-2xl md:sticky md:top-0 md:z-auto md:h-dvh md:w-[400px] md:max-w-none md:shrink-0 md:shadow-none">
           <div className="flex items-center justify-between border-b border-border px-4 py-3">
             <div className="flex items-center gap-2">
               <SparklesIcon className="size-4 text-[var(--accent)]" />

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, ScrollShadow, Spinner, TextArea, Tooltip } from "@heroui/react";
 import SelectNative from "./SelectNative";
@@ -86,7 +86,17 @@ export default function ChatPanel({ client }: { client: APIClient }) {
     sendMutation.mutate(text);
   }
 
+  // Enter sends, Shift+Enter inserts a newline; no manual line breaks needed
+  // for this use case.
+  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      submit(event as unknown as FormEvent<HTMLFormElement>);
+    }
+  }
+
   const messages = messagesQuery.data?.items ?? [];
+
 
   return (
     <div className="flex h-full flex-col gap-3">
@@ -179,9 +189,10 @@ export default function ChatPanel({ client }: { client: APIClient }) {
         <TextArea
           aria-label="消息内容"
           rows={2}
-          placeholder="例如：帮我加一个明天交房租的任务"
+          placeholder="例如：帮我加一个明天交房租的任务（回车发送）"
           value={content}
           onChange={(event) => setContent(event.target.value)}
+          onKeyDown={onKeyDown}
           className="w-full pr-12"
         />
         <Button
