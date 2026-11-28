@@ -1,22 +1,14 @@
 package httpapi
 
 import (
-	"context"
-	"crypto/rand"
 	"crypto/subtle"
-	"encoding/hex"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 )
 
-const (
-	maxBodyBytes = 1 << 20 // 1 MiB
-	requestIDKey = ctxKey("request_id")
-)
-
-type ctxKey string
+const maxBodyBytes = 1 << 20 // 1 MiB
 
 type statusRecorder struct {
 	http.ResponseWriter
@@ -38,28 +30,6 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 	return r.ResponseWriter.Write(b)
 }
 
-// Flush lets streaming handlers keep working through the recorder.
-func (r *statusRecorder) Flush() {
-	if f, ok := r.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-// Unwrap supports http.ResponseController.
-func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
-
-func requestID(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		buf := make([]byte, 8)
-		if _, err := rand.Read(buf); err != nil {
-			buf = []byte("00000000")
-		}
-		id := hex.EncodeToString(buf)
-		w.Header().Set("X-Request-ID", id)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey, id)))
-	})
-}
-
 func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -69,12 +39,10 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 			rec.status = http.StatusOK
 		}
 		s.log.LogAttrs(r.Context(), slog.LevelInfo, "request",
-			slog.String("request_id", requestIDFrom(r.Context())),
 			slog.String("method", r.Method),
 			slog.String("path", r.URL.Path),
 			slog.Int("status", rec.status),
 			slog.Int64("duration_ms", time.Since(start).Milliseconds()),
-			slog.String("client", r.Header.Get("X-Client")),
 		)
 	})
 }
@@ -83,12 +51,7 @@ func (s *Server) recoverPanic(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				s.log.Error("panic recovered",
-					"request_id", requestIDFrom(r.Context()),
-					"panic", rec,
-				)
-				// The response may already be streaming or committed; writing
-				// a second header would only produce a superfluous-write error.
+				s.log.Error("panic recovered", "panic", rec)
 				if sr, ok := w.(*statusRecorder); ok && sr.status != 0 {
 					return
 				}
@@ -109,12 +72,6 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		// Only advertise HSTS when the request actually arrived over TLS,
-		// either directly or through a TLS-terminating reverse proxy.
-		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -146,11 +103,4 @@ func bearerToken(header string) (string, bool) {
 	}
 	tok = strings.TrimSpace(tok)
 	return tok, tok != ""
-}
-
-func requestIDFrom(ctx context.Context) string {
-	if v, ok := ctx.Value(requestIDKey).(string); ok {
-		return v
-	}
-	return ""
 }
