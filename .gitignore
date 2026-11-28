@@ -18,8 +18,3 @@ web/dist/*
 .idea/
 .vscode/
 
-# test artifacts
-test-results/
-web/playwright-report/
-web/screenshots/
-/*.png

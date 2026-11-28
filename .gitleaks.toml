@@ -8,8 +8,6 @@ useDefault = true
 [allowlist]
 description = "Fake tokens used by tests and examples"
 paths = [
-  '''web/playwright\.config\.ts''',
-  '''web/e2e/.*''',
   '''internal/.*_test\.go''',
   '''\.env\.example''',
 ]

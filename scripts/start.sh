@@ -46,11 +46,11 @@ done
 
 if [ "$build" = 1 ]; then
   command -v npm >/dev/null 2>&1 || {
-    echo "start.sh: 需要 npm（Node.js 20+ 与 Go 1.25+）" >&2
+    echo "start.sh: 需要 npm（Node.js 24+ 与 Go 1.27+）" >&2
     exit 1
   }
   command -v go >/dev/null 2>&1 || {
-    echo "start.sh: 需要 go（Go 1.25+）" >&2
+    echo "start.sh: 需要 go（Go 1.27+）" >&2
     exit 1
   }
 

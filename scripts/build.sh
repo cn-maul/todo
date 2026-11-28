@@ -9,7 +9,7 @@ if [ ! -d web/node_modules ]; then
 fi
 (cd web && npm run build)
 
-version="${TODO_VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.4.0-m3)}"
+version="${TODO_VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo 1.0.0)}"
 go build -trimpath \
   -ldflags "-s -w -X github.com/cn-maul/todo/internal/buildinfo.Version=${version}" \
   -o bin/todo ./cmd/todo

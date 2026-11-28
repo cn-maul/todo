@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Input } from "@heroui/react";
 import { errorMessage, type APIClient, type ChatMessage } from "../lib/api";
@@ -14,14 +14,11 @@ export default function ChatPage({ client }: { client: APIClient }) {
     queryFn: () => client.listSessions(),
   });
 
-  const [sessionId, setSessionId] = useState<number | null>(null);
-  const sessions = sessionsQuery.data?.items ?? [];
-
-  useEffect(() => {
-    if (sessionId === null && sessions.length > 0) {
-      setSessionId(sessions[0].id);
-    }
-  }, [sessionId, sessions]);
+  const [selectedSessionId, setSelectedSessionId] = useState<number | null>(null);
+  const sessions = useMemo(() => sessionsQuery.data?.items ?? [], [sessionsQuery.data]);
+  // No explicit selection yet → fall back to the most recent session.
+  const sessionId = selectedSessionId ?? sessions[0]?.id ?? null;
+  const setSessionId = setSelectedSessionId;
 
   const messagesQuery = useQuery({
     queryKey: ["chat-messages", sessionId],

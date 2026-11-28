@@ -1,12 +1,13 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Input } from "@heroui/react";
 import { errorMessage, type APIClient } from "../lib/api";
 
 export default function SettingsPage({ client }: { client: APIClient }) {
   const queryClient = useQueryClient();
-  const [endpoint, setEndpoint] = useState("");
-  const [model, setModel] = useState("");
+  // Local edits; null means "show the value stored on the server".
+  const [endpointInput, setEndpointInput] = useState<string | null>(null);
+  const [modelInput, setModelInput] = useState<string | null>(null);
   const [apiKey, setAPIKey] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -16,13 +17,9 @@ export default function SettingsPage({ client }: { client: APIClient }) {
     queryFn: () => client.getLLMSettings(),
   });
 
-  useEffect(() => {
-    const data = settingsQuery.data;
-    if (data) {
-      setEndpoint(data.endpoint);
-      setModel(data.model);
-    }
-  }, [settingsQuery.data]);
+  const stored = settingsQuery.data;
+  const endpoint = endpointInput ?? stored?.endpoint ?? "";
+  const model = modelInput ?? stored?.model ?? "";
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["llm-settings"] });
 
@@ -48,8 +45,8 @@ export default function SettingsPage({ client }: { client: APIClient }) {
   const clearMutation = useMutation({
     mutationFn: () => client.clearLLMSettings(),
     onSuccess: () => {
-      setEndpoint("");
-      setModel("");
+      setEndpointInput(null);
+      setModelInput(null);
       setAPIKey("");
       setError("");
       setNotice("已清除配置");
@@ -66,15 +63,13 @@ export default function SettingsPage({ client }: { client: APIClient }) {
     saveMutation.mutate();
   }
 
-  const data = settingsQuery.data;
-
   return (
     <div className="max-w-2xl space-y-5">
       <header>
         <h1 className="text-xl font-semibold">LLM 设置</h1>
         <p className="mt-1 text-sm text-muted">
           配置用于对话的模型服务。保存时会探测一次 Endpoint 以确定协议。
-          {data ? ` 当前状态：${data.has_key ? "已配置 Key" : "未配置 Key"}` : ""}
+          {stored ? ` 当前状态：${stored.has_key ? "已配置 Key" : "未配置 Key"}` : ""}
         </p>
       </header>
 
@@ -84,7 +79,7 @@ export default function SettingsPage({ client }: { client: APIClient }) {
           <Input
             placeholder="https://api.example.com/v1"
             value={endpoint}
-            onChange={(event) => setEndpoint(event.target.value)}
+            onChange={(event) => setEndpointInput(event.target.value)}
           />
         </label>
         <label className="block space-y-1.5">
@@ -92,7 +87,7 @@ export default function SettingsPage({ client }: { client: APIClient }) {
           <Input
             placeholder="例如 gpt-4o / claude-sonnet-4-5 / qwen-max"
             value={model}
-            onChange={(event) => setModel(event.target.value)}
+            onChange={(event) => setModelInput(event.target.value)}
           />
         </label>
         <label className="block space-y-1.5">
@@ -100,7 +95,7 @@ export default function SettingsPage({ client }: { client: APIClient }) {
           <Input
             type="password"
             autoComplete="off"
-            placeholder={data?.has_key ? "已保存（留空表示沿用旧 Key）" : "必填"}
+            placeholder={stored?.has_key ? "已保存（留空表示沿用旧 Key）" : "必填"}
             value={apiKey}
             onChange={(event) => setAPIKey(event.target.value)}
           />
@@ -127,7 +122,7 @@ export default function SettingsPage({ client }: { client: APIClient }) {
             onPress={() => {
               if (confirm("清除已保存的 LLM 配置？")) clearMutation.mutate();
             }}
-            isDisabled={clearMutation.isPending || !data?.endpoint}
+            isDisabled={clearMutation.isPending || !stored?.endpoint}
           >
             清除
           </Button>
