@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/cn-maul/rosetta v1.3.3
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
